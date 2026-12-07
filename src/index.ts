@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import { createAuth } from "@/auth";
 import { loadConfig } from "@/config/env";
 import { requestId } from "@/middleware/request-id";
+import { cognitoAdmin } from "@/middleware/cognito-admin";
 import { requestLogging } from "@/middleware/logging";
 import { onError } from "@/middleware/error";
 import { ApiError, toErrorBody } from "@/lib/errors";
@@ -49,6 +50,13 @@ app.on(["GET", "POST"], "/api/auth/*", (c) => {
   const auth = createAuth(c.env);
   return auth.handler(c.req.raw);
 });
+
+// Admin routes also accept a Cognito access token (Bearer) in the admin group.
+// Requests without a Bearer header are untouched (Better Auth cookie flow).
+for (const base of ["/api/users", "/api/licenses", "/api/keys"]) {
+  app.use(base, cognitoAdmin);
+  app.use(`${base}/*`, cognitoAdmin);
+}
 
 // --- Application routes ---
 app.route("/api/health", health);

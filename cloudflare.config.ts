@@ -35,6 +35,10 @@ const portalWorker = defineWorker({
 	env: {
 		APP_ENV: bindings.text("production"),
 		PORTAL_ORIGIN: bindings.text("https://portal.trackdub.com"),
+		// Set to the Cognito user pool issuer / app client id at cutover.
+		// Bearer auth on admin routes is rejected while these are empty.
+		COGNITO_ISSUER: bindings.text(""),
+		COGNITO_CLIENT_ID: bindings.text(""),
 		DB: bindings.d1({
 			name: "trackdub_api",
 			id: "073c0238-db61-40d3-b1ee-3e7555493a72",

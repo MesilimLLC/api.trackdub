@@ -18,7 +18,9 @@
   ],
   "vars": {
     "APP_ENV": "production",
-    "PORTAL_ORIGIN": "https://portal.trackdub.com"
+    "PORTAL_ORIGIN": "https://portal.trackdub.com",
+    "COGNITO_ISSUER": "",
+    "COGNITO_CLIENT_ID": ""
   },
   "d1_databases": [
     {
