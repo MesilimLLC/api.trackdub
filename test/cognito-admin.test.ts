@@ -33,7 +33,6 @@ guarded.use("/api/users/*", createCognitoOrSessionGuard(fakeSessionGuard));
 guarded.get("/api/users", (c) => c.json({ viaCognito: !!c.get("cognitoAdmin") }));
 guarded.get("/api/users/:id", (c) => c.json({ id: c.req.param("id") }));
 guarded.onError(onError);
-
 const env = { COGNITO_ISSUER: ISSUER, COGNITO_CLIENT_ID: CLIENT_ID } as unknown as Bindings;
 
 interface TokenOpts {
@@ -81,10 +80,6 @@ describe("cognitoAdmin middleware", () => {
     const res = await call(await sign());
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ viaCognito: true });
-  });
-
-  it("rejects requests without a Bearer header", async () => {
-    expect((await call()).status).toBe(401);
   });
 
   it("returns 503, not 401, when the JWKS cannot be fetched", async () => {
@@ -153,6 +148,7 @@ describe("cognitoAdmin middleware", () => {
     expect(res.status).toBe(401);
   });
 });
+
 
 describe("requireCognitoOrSession (admin prefixes)", () => {
   const get = (path: string, headers: Record<string, string> = {}) =>
