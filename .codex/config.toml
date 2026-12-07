@@ -1,5 +1,0 @@
-[mcp_servers.trackdub-docs-rag]
-url = "https://trackdub-docs-rag.trackdub.workers.dev/mcp"
-
-[mcp_servers.trackdub-docs-rag.http_headers]
-Authorization = "Bearer 16abb5bbc62c90ff94a69f9df796c23ddb4fc95af1af02fe"
