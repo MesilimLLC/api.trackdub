@@ -2,7 +2,7 @@ import { bindings, defineConfig, defineWorker } from "cf/config";
 
 /**
  * Secret-like files are not read by `cf` and are not part of this file:
- * .dev.vars, .dev.vars.docs-rag, .dev.vars.docs-rag.env, .dev.vars.example.
+ * .dev.vars, .dev.vars.example.
  * `cf dev` still loads .dev.vars locally.
  *
  * D1 migrations metadata (`migrations_dir` in Wrangler) is not part of

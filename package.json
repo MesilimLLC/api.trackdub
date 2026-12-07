@@ -16,12 +16,6 @@
     "db:migrate:local": "cf d1 migrations apply 073c0238-db61-40d3-b1ee-3e7555493a72 --local --dir drizzle",
     "db:migrate:remote": "cf d1 migrations apply 073c0238-db61-40d3-b1ee-3e7555493a72 --dir drizzle",
     "cf-typegen": "cf workers types",
-    "gen:docs-rag-pin": "node scripts/gen-docs-rag-pin.mjs",
-    "check:docs-rag-pin": "node scripts/gen-docs-rag-pin.mjs --check",
-    "predev:docs-rag": "node scripts/gen-docs-rag-pin.mjs",
-    "dev:docs-rag": "wrangler dev --config wrangler.docs-rag.jsonc",
-    "predeploy:docs-rag": "node scripts/gen-docs-rag-pin.mjs",
-    "deploy:docs-rag": "wrangler deploy --config wrangler.docs-rag.jsonc",
     "dev:activation": "cf dev --mode activation",
     "dev:activation:local": "cf dev --mode activation-local --port 8787",
     "deploy:activation": "cf deploy --mode activation",
@@ -37,10 +31,6 @@
   },
   "dependencies": {
     "@cloudflare/workerd-linux-64": "^1.20260731.1",
-    "@modelcontextprotocol/client": "2.0.0",
-    "@modelcontextprotocol/sdk": "1.30.0",
-    "@modelcontextprotocol/server": "2.0.0",
-    "agents": "^0.24.0",
     "better-auth": "1.6.25",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.13.8",
@@ -64,10 +54,5 @@
     "@cloudflare/workerd-linux-64": true,
     "@cloudflare/workerd-windows-64": true,
     "es5-ext@0.10.64": true
-  },
-  "overrides": {
-    "@modelcontextprotocol/sdk": {
-      "zod": "3.25.76"
-    }
   }
 }
