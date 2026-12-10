@@ -62,13 +62,6 @@ export function getCognitoKeySet(issuer: string): JWTVerifyGetKey {
   return keySet;
 }
 
-/** Test helper. */
-export function __setCognitoKeySet(issuer: string, keySet: JWTVerifyGetKey | null): void {
-  if (keySet) keySetCache.set(issuer, keySet);
-  else keySetCache.delete(issuer);
-}
-
-/**
 /**
  * True when verification failed because the JWKS could not be retrieved
  * (timeout, non-200, malformed set, network error) rather than because the

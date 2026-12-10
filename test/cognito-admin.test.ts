@@ -1,8 +1,7 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { __setCognitoKeySet } from "@/lib/cognito";
+import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import { cognitoAdmin, createCognitoOrSessionGuard } from "@/middleware/cognito-admin";
 import { ApiError } from "@/lib/errors";
 import { loadCognitoConfig, ConfigError } from "@/config/env";
@@ -16,6 +15,7 @@ const fakeSessionGuard = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 const ISSUER = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_TEST";
+const UNAVAILABLE_ISSUER = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_DOWN";
 const CLIENT_ID = "test-client-id";
 const KID = "test-kid";
 
@@ -42,7 +42,6 @@ interface TokenOpts {
   groups?: string[];
   clientId?: string;
   exp?: number | string;
-  alg?: string;
 }
 
 async function sign(o: TokenOpts = {}): Promise<string> {
@@ -72,10 +71,24 @@ beforeAll(async () => {
   privateKey = pair.privateKey;
   otherPrivateKey = (await generateKeyPair("RS256")).privateKey;
   const jwk: JWK = { ...(await exportJWK(pair.publicKey)), kid: KID, alg: "RS256", use: "sig" };
-  __setCognitoKeySet(ISSUER, createLocalJWKSet({ keys: [jwk] }));
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === `${ISSUER}/.well-known/jwks.json`) {
+      return Promise.resolve(Response.json({ keys: [jwk] }));
+    }
+    return Promise.reject(new TypeError("Unexpected or unavailable test JWKS URL"));
+  });
 });
 
+afterAll(() => vi.unstubAllGlobals());
+
 describe("cognitoAdmin middleware", () => {
+  it("does not export a production key-set mutator", async () => {
+    const module = await vi.importActual<typeof import("@/lib/cognito")>("@/lib/cognito");
+    expect(module).not.toHaveProperty("__setCognitoKeySet");
+  });
+
+
   it("accepts a valid admin access token", async () => {
     const res = await call(await sign());
     expect(res.status).toBe(200);
@@ -83,15 +96,11 @@ describe("cognitoAdmin middleware", () => {
   });
 
   it("returns 503, not 401, when the JWKS cannot be fetched", async () => {
-    const other = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_DOWN";
-    __setCognitoKeySet(other, async () => {
-      throw new TypeError("fetch failed");
-    });
-    const token = await sign({ issuer: other });
+    const token = await sign({ issuer: UNAVAILABLE_ISSUER });
     const res = await app.request(
       "/api/keys",
       { headers: { Authorization: `Bearer ${token}` } },
-      { COGNITO_ISSUER: other, COGNITO_CLIENT_ID: CLIENT_ID } as unknown as Bindings,
+      { COGNITO_ISSUER: UNAVAILABLE_ISSUER, COGNITO_CLIENT_ID: CLIENT_ID } as unknown as Bindings,
     );
     expect(res.status).toBe(503);
   });
