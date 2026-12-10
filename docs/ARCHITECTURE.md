@@ -58,23 +58,15 @@ Every request flows through this chain (`src/index.ts`):
    returned. All errors share `{ error: { code, message, requestId } }`.
 
 ### Planned admin routes
-No handlers are registered for the planned prefixes `/api/users/*`, `/api/licenses/*`,
-or `/api/keys/*`. The middleware is registered, but requests that pass it still
-receive 404. The existing `POST /api/admin/invite` route continues to require the
-operator bearer token via `requireAdminToken`.
 
-For the planned prefixes, `requireCognitoOrSession` verifies a presented Cognito
-Bearer token (RS256 signature against the pool JWKS, issuer, expiry,
-`token_use=access`, `client_id`, and the admin group). An invalid Bearer token
-does not fall back to a cookie. Without a Bearer token, `requireAuth` verifies
-the Better Auth session but does not verify admin privileges. Admin
-authorization for this session path must be implemented before handlers are
-added.
+The portal Worker does not mount `/api/users`, `/api/licenses`, or `/api/keys`.
+`POST /api/admin/invite` still requires `ADMIN_API_TOKEN` via `requireAdminToken`.
 
-The middleware returns 401 for bad/missing credentials or unconfigured Cognito,
-403 for a valid Cognito token without the admin group, or 503 if it cannot
-fetch the JWKS. Rejections include the request ID and reason in logs. Configure
-`COGNITO_ISSUER` and `COGNITO_CLIENT_ID` together to enable Bearer verification.
+The unmounted `cognitoAdmin` middleware is available for future admin handlers.
+It requires a Cognito admin access token verified against the configured user
+pool and app client (`COGNITO_ISSUER` and `COGNITO_CLIENT_ID`). It does not
+accept Better Auth sessions. Any future session-based admin access must check
+admin privileges separately; `requireAuth` only verifies identity.
 
 ## Authentication flows
 

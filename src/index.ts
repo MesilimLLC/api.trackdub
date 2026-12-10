@@ -3,7 +3,6 @@ import { cors } from "hono/cors";
 import { createAuth } from "@/auth";
 import { loadConfig } from "@/config/env";
 import { requestId } from "@/middleware/request-id";
-import { requireCognitoOrSession } from "@/middleware/cognito-admin";
 import { requestLogging } from "@/middleware/logging";
 import { onError } from "@/middleware/error";
 import { ApiError, toErrorBody } from "@/lib/errors";
@@ -50,12 +49,6 @@ app.on(["GET", "POST"], "/api/auth/*", (c) => {
   const auth = createAuth(c.env);
   return auth.handler(c.req.raw);
 });
-
-// Planned admin prefixes have no handlers yet. Cognito Bearer verification
-// checks the admin group; the cookie fallback authenticates the session only.
-for (const base of ["/api/users", "/api/licenses", "/api/keys"]) {
-  app.use(`${base}/*`, requireCognitoOrSession);
-}
 
 // --- Application routes ---
 app.route("/api/health", health);

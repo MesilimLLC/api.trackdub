@@ -1,4 +1,4 @@
-import type { Context, MiddlewareHandler } from "hono";
+import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import { ConfigError, loadCognitoConfig } from "@/config/env";
 import {
@@ -8,7 +8,6 @@ import {
 } from "@/lib/cognito";
 import { ApiError } from "@/lib/errors";
 import { logger } from "@/lib/logger";
-import { requireAuth } from "@/middleware/auth";
 import type { AppEnv } from "@/types/env";
 
 const BEARER = /^Bearer\s/i;
@@ -82,18 +81,3 @@ export const cognitoAdmin = createMiddleware<AppEnv>(async (c, next) => {
   }
   await next();
 });
-
-/**
- * Guard for the admin route prefixes. Fails closed: the request needs either a
- * verified Cognito admin Bearer token or a valid Better Auth session (cookie).
- * A request that presents a Bearer header is judged on that token alone, so a
- * bad token is never rescued by a cookie.
- */
-export function createCognitoOrSessionGuard(sessionGuard: MiddlewareHandler<AppEnv>) {
-  return createMiddleware<AppEnv>(async (c, next) => {
-    if (hasBearer(c)) return cognitoAdmin(c, next);
-    return sessionGuard(c, next);
-  });
-}
-
-export const requireCognitoOrSession = createCognitoOrSessionGuard(requireAuth);

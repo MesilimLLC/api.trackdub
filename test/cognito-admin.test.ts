@@ -1,19 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { createMiddleware } from "hono/factory";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { cognitoAdmin, createCognitoOrSessionGuard } from "@/middleware/cognito-admin";
-import { ApiError } from "@/lib/errors";
+import { cognitoAdmin } from "@/middleware/cognito-admin";
 import { loadCognitoConfig, ConfigError } from "@/config/env";
-
 import { onError } from "@/middleware/error";
 import type { AppEnv, Bindings } from "@/types/env";
 
-// Stand-in for the Better Auth session guard: a "session" cookie means signed in.
-const fakeSessionGuard = createMiddleware<AppEnv>(async (c, next) => {
-  if (!c.req.header("cookie")?.includes("session=ok")) throw ApiError.unauthorized();
-  await next();
-});
 const ISSUER = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_TEST";
 const UNAVAILABLE_ISSUER = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_DOWN";
 const CLIENT_ID = "test-client-id";
@@ -23,16 +15,10 @@ let privateKey: CryptoKey;
 let otherPrivateKey: CryptoKey;
 
 const app = new Hono<AppEnv>();
-app.use("/api/keys", cognitoAdmin);
-app.get("/api/keys", (c) => c.json({ viaCognito: !!c.get("cognitoAdmin") }));
+app.use("/admin-test", cognitoAdmin);
+app.get("/admin-test", (c) => c.json({ viaCognito: !!c.get("cognitoAdmin") }));
 app.onError(onError);
 
-// Mounted the way src/index.ts mounts the admin prefixes.
-const guarded = new Hono<AppEnv>();
-guarded.use("/api/users/*", createCognitoOrSessionGuard(fakeSessionGuard));
-guarded.get("/api/users", (c) => c.json({ viaCognito: !!c.get("cognitoAdmin") }));
-guarded.get("/api/users/:id", (c) => c.json({ id: c.req.param("id") }));
-guarded.onError(onError);
 const env = { COGNITO_ISSUER: ISSUER, COGNITO_CLIENT_ID: CLIENT_ID } as unknown as Bindings;
 
 interface TokenOpts {
@@ -60,7 +46,7 @@ async function sign(o: TokenOpts = {}): Promise<string> {
 
 function call(token?: string) {
   return app.request(
-    "/api/keys",
+    "/admin-test",
     { headers: token ? { Authorization: `Bearer ${token}` } : {} },
     env,
   );
@@ -88,6 +74,9 @@ describe("cognitoAdmin middleware", () => {
     expect(module).not.toHaveProperty("__setCognitoKeySet");
   });
 
+  it("requires a Bearer token", async () => {
+    expect((await call()).status).toBe(401);
+  });
 
   it("accepts a valid admin access token", async () => {
     const res = await call(await sign());
@@ -98,7 +87,7 @@ describe("cognitoAdmin middleware", () => {
   it("returns 503, not 401, when the JWKS cannot be fetched", async () => {
     const token = await sign({ issuer: UNAVAILABLE_ISSUER });
     const res = await app.request(
-      "/api/keys",
+      "/admin-test",
       { headers: { Authorization: `Bearer ${token}` } },
       { COGNITO_ISSUER: UNAVAILABLE_ISSUER, COGNITO_CLIENT_ID: CLIENT_ID } as unknown as Bindings,
     );
@@ -150,40 +139,10 @@ describe("cognitoAdmin middleware", () => {
 
   it("rejects Bearer when Cognito is not configured", async () => {
     const res = await app.request(
-      "/api/keys",
+      "/admin-test",
       { headers: { Authorization: `Bearer ${await sign()}` } },
       {} as unknown as Bindings,
     );
-    expect(res.status).toBe(401);
-  });
-});
-
-
-describe("requireCognitoOrSession (admin prefixes)", () => {
-  const get = (path: string, headers: Record<string, string> = {}) =>
-    guarded.request(path, { headers }, env);
-
-  it("rejects anonymous requests on the bare prefix and sub-paths", async () => {
-    expect((await get("/api/users")).status).toBe(401);
-    expect((await get("/api/users/42")).status).toBe(401);
-  });
-
-  it("accepts a valid session cookie", async () => {
-    const res = await get("/api/users", { cookie: "session=ok" });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ viaCognito: false });
-  });
-
-  it("accepts a valid admin Bearer token", async () => {
-    const res = await get("/api/users/42", { Authorization: `Bearer ${await sign()}` });
-    expect(res.status).toBe(200);
-  });
-
-  it("does not let a cookie rescue an invalid Bearer token", async () => {
-    const res = await get("/api/users", {
-      Authorization: `Bearer ${await sign({ key: otherPrivateKey })}`,
-      cookie: "session=ok",
-    });
     expect(res.status).toBe(401);
   });
 });
