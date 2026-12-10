@@ -57,17 +57,24 @@ Every request flows through this chain (`src/index.ts`):
    errors and anything unexpected → generic 500. Stack traces are logged, never
    returned. All errors share `{ error: { code, message, requestId } }`.
 
-### Admin routes: Cognito Bearer or session
-`/api/users/*`, `/api/licenses/*` and `/api/keys/*` are guarded by `requireCognitoOrSession`
-(`src/middleware/cognito-admin.ts`). It fails closed: the request needs either a
-Cognito access token in `Authorization: Bearer` (RS256 signature against the pool
-JWKS, issuer, expiry, `token_use=access`, `client_id`, `admin` group) or a valid Better
-Auth session cookie. A request that sends a Bearer header is judged on that token
-alone. Responses: 401 bad/missing credentials or Cognito not configured, 403 valid
-token without the `admin` group, 503 when the JWKS cannot be fetched. Rejections are
-logged with the request id and reason. Bearer auth is enabled by setting
-`COGNITO_ISSUER` and `COGNITO_CLIENT_ID` together (validated in `src/config/env.ts`);
-cookie auth stays in place until cutover.
+### Planned admin routes
+No handlers are registered for the planned prefixes `/api/users/*`, `/api/licenses/*`,
+or `/api/keys/*`. The middleware is registered, but requests that pass it still
+receive 404. The existing `POST /api/admin/invite` route continues to require the
+operator bearer token via `requireAdminToken`.
+
+For the planned prefixes, `requireCognitoOrSession` verifies a presented Cognito
+Bearer token (RS256 signature against the pool JWKS, issuer, expiry,
+`token_use=access`, `client_id`, and the admin group). An invalid Bearer token
+does not fall back to a cookie. Without a Bearer token, `requireAuth` verifies
+the Better Auth session but does not verify admin privileges. Admin
+authorization for this session path must be implemented before handlers are
+added.
+
+The middleware returns 401 for bad/missing credentials or unconfigured Cognito,
+403 for a valid Cognito token without the admin group, or 503 if it cannot
+fetch the JWKS. Rejections include the request ID and reason in logs. Configure
+`COGNITO_ISSUER` and `COGNITO_CLIENT_ID` together to enable Bearer verification.
 
 ## Authentication flows
 

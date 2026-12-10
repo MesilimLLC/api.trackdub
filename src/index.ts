@@ -51,9 +51,8 @@ app.on(["GET", "POST"], "/api/auth/*", (c) => {
   return auth.handler(c.req.raw);
 });
 
-// Admin routes require either a Cognito admin access token (Bearer) or a valid
-// Better Auth session; anonymous requests get 401. In Hono `/x/*` also matches
-// the bare `/x` path, so one registration covers both.
+// Planned admin prefixes have no handlers yet. Cognito Bearer verification
+// checks the admin group; the cookie fallback authenticates the session only.
 for (const base of ["/api/users", "/api/licenses", "/api/keys"]) {
   app.use(`${base}/*`, requireCognitoOrSession);
 }
