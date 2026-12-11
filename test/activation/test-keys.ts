@@ -1,6 +1,6 @@
 /**
  * Ephemeral ECDSA P-256 keypair used only by activation Worker tests. Kept in
- * its own plain module (no vite/vitest-pool-workers imports) so it can be
+ * its own plain module (no vite/@cloudflare/vitest-plugin imports) so it can be
  * safely imported both by vitest.activation.config.ts (Node build context)
  * and by test files that run inside the workerd runtime — importing anything
  * that pulls in Node-only build tooling from inside workerd fails to resolve

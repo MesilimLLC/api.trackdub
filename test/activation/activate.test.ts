@@ -201,4 +201,10 @@ describe("POST /activate", () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "invalid_key" });
   });
+
+  it("resolves activationWorker bindings rather than portalWorker", () => {
+    const raw = bindings as unknown as Record<string, unknown>;
+    expect(raw.PORTAL_ORIGIN).toBeUndefined();
+    expect(raw.MEDIA).toBeUndefined();
+  });
 });

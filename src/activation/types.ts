@@ -12,7 +12,7 @@ export interface ActivationBindings {
   /** D1 holding `licenses` + `activations`. Separate DB from the portal's. */
   DB: D1Database;
 
-  // --- Public configuration (wrangler `vars`) ---
+  // --- Public configuration (`cloudflare.config.ts` bindings.text) ---
   APP_ENV: string;
   /** Issuer URI written to the `iss` claim; matches the desktop trust ring. */
   ACTIVATION_ISSUER: string;
@@ -25,7 +25,7 @@ export interface ActivationBindings {
    */
   SIGNING_KEY_ID: string;
 
-  // --- Secrets (.dev.vars locally, `wrangler secret put` deployed) ---
+  // --- Secrets (.dev.vars locally, `cf workers secrets update` deployed) ---
   /** ECC P-256 private key, PKCS#8 PEM. The private half of SIGNING_KEY_ID. */
   SIGNING_KEY: string;
   /** Bearer token guarding `POST /admin/licenses`. */

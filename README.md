@@ -18,7 +18,7 @@ the portal.
 - **Cloudflare D1** (SQLite) via **Drizzle ORM** + Drizzle Kit migrations
 - **Cloudflare R2** (`MEDIA` binding) — media uploads for `/api/dubs/upload`
 - **Zod** for config + request validation
-- **Vitest** (`@cloudflare/vitest-pool-workers`) — tests run in real `workerd`
+- **Vitest** (`@cloudflare/vitest-plugin`) — tests run in real `workerd`
 
 ## Layout
 
@@ -32,7 +32,7 @@ src/
   routes/           health, version, languages, admin (invite)
   lib/              logger, errors, crypto, static languages
   types/            Bindings + Hono Variables
-drizzle/            Generated SQL migrations (also wrangler migrations_dir)
+drizzle/            Generated SQL migrations (applied via `cf d1 migrations apply <DB_ID> --dir drizzle`)
 test/               health, cors, error, auth-middleware, session
 docs/               ARCHITECTURE.md, CONTRACT-MISMATCHES.md
 ```
@@ -41,12 +41,12 @@ docs/               ARCHITECTURE.md, CONTRACT-MISMATCHES.md
 
 | Name                  | Kind    | Where set                                   | Notes |
 | --------------------- | ------- | ------------------------------------------- | ----- |
-| `APP_ENV`             | public  | `wrangler.jsonc` → `vars`                   | `development` \| `staging` \| `production` |
-| `PORTAL_ORIGIN`       | public  | `wrangler.jsonc` → `vars`                   | Exact portal origin, e.g. `https://portal.trackdub.com`. Drives CORS + trustedOrigins. |
-| `BETTER_AUTH_SECRET`  | secret  | `.dev.vars` (local) / `wrangler secret put` | ≥16 chars. `openssl rand -base64 32`. Signs sessions. |
-| `ADMIN_API_TOKEN`     | secret  | `.dev.vars` (local) / `wrangler secret put` | ≥16 chars. Guards the invite endpoint. |
-| `DB`                  | binding | `wrangler.jsonc` → `d1_databases`           | D1 database. |
-| `MEDIA`               | binding | `wrangler.jsonc` → `r2_buckets`             | R2 bucket for `/api/dubs/upload` (and later download outputs). |
+| `APP_ENV`             | public  | `cloudflare.config.ts` (`portalWorker.env`)          | `development` \| `staging` \| `production` |
+| `PORTAL_ORIGIN`       | public  | `cloudflare.config.ts` (`portalWorker.env`)          | Exact portal origin, e.g. `https://portal.trackdub.com`. Drives CORS + trustedOrigins. |
+| `BETTER_AUTH_SECRET`  | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. `openssl rand -base64 32`. Signs sessions. |
+| `ADMIN_API_TOKEN`     | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. Guards the invite endpoint. |
+| `DB`                  | binding | `cloudflare.config.ts` (`bindings.d1`)               | D1 database. |
+| `MEDIA`               | binding | `cloudflare.config.ts` (`bindings.r2`)               | R2 bucket for `/api/dubs/upload` (and later download outputs). |
 
 Config is validated on first request (`src/config/env.ts`); anything missing or
 malformed fails fast with a clear, secret-free error.
@@ -60,31 +60,31 @@ bun install --frozen-lockfile
 cp .dev.vars.example .dev.vars   # then fill in secrets
 bun run db:generate              # regenerate migrations after schema changes
 bun run db:migrate:local         # apply migrations to local D1
-bun run dev                      # wrangler dev
+bun run dev                      # cf dev
 bun test                         # vitest (workerd)
 bun run typecheck                # tsc --noEmit
 ```
 
 ## Deploy
 
-1. **Create the D1 database** and paste its id into `wrangler.jsonc`
-   (`d1_databases[0].database_id`):
+1. **Create the D1 database** and paste its id into `cloudflare.config.ts`
+   (`portalWorker.env.DB`):
 
    ```bash
-   npx wrangler d1 create trackdub_api
+   npx cf d1 create trackdub_api
    ```
 
 2. **Create the R2 bucket** referenced by the `MEDIA` binding:
 
    ```bash
-   npx wrangler r2 bucket create trackdub-media
+   npx cf r2 buckets create trackdub-media
    ```
 
 3. **Set secrets** for the deployed Worker:
 
    ```bash
-   npx wrangler secret put BETTER_AUTH_SECRET
-   npx wrangler secret put ADMIN_API_TOKEN
+   npx cf workers secrets update BETTER_AUTH_SECRET --worker trackdub-api --type secret_text
+   npx cf workers secrets update ADMIN_API_TOKEN --worker trackdub-api --type secret_text
    ```
 
 4. **Apply migrations** to the remote D1:
@@ -93,8 +93,8 @@ bun run typecheck                # tsc --noEmit
    bun run db:migrate:remote
    ```
 
-5. **Deploy** and attach the custom domain (`api.trackdub.com` is configured as a
-   `custom_domain` route in `wrangler.jsonc`):
+5. **Deploy** and attach the custom domain (`api.trackdub.com` is configured in
+   `portalWorker.domains` in `cloudflare.config.ts`):
 
    ```bash
    bun run deploy

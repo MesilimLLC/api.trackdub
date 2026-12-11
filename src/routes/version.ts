@@ -7,7 +7,7 @@ import type { AppEnv } from "@/types/env";
  * contract, but required as a PR1 deliverable and useful for deploy verification.
  *
  * `build`/`commit` come from Cloudflare's Version Metadata binding when enabled
- * (`[version_metadata]` in wrangler config), falling back to "unknown".
+ * (`bindings.versionMetadata()` in `cloudflare.config.ts`), falling back to "unknown".
  */
 export const version = new Hono<AppEnv>();
 

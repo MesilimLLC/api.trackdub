@@ -53,7 +53,7 @@ Do not approve a PR if any of these are unclear:
 - [ ] The PR description explicitly states non-goals.
 - [ ] Unrelated cleanup is absent or clearly separated.
 - [ ] Changes stay in this Worker's owned surface (routes, middleware, auth,
-      db/schema, wrangler config, tests, docs). Portal UI belongs in
+      db/schema, cloudflare.config.ts, tests, docs). Portal UI belongs in
       `portal.trackdub`.
 
 ### 2. Hard architectural constraints
@@ -94,7 +94,7 @@ Treat these as request-changes items, not suggestions.
 
 - [ ] New env vars are documented in `README.md` and validated in
       `src/config/env.ts`.
-- [ ] `wrangler.jsonc` binding changes (D1, R2, vars) are intentional and
+- [ ] `cloudflare.config.ts` binding changes (D1, R2, vars) are intentional and
       called out.
 - [ ] Error responses keep the shared `{ error: { code, message, requestId } }`
       shape; stacks stay in logs only.

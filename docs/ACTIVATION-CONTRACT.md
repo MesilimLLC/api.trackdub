@@ -1,7 +1,7 @@
 # Activation service contract
 
 `src/activation/` is a **separate Cloudflare Worker** (`trackdub-activation`,
-deployed from `wrangler.activation.jsonc`) from the portal API in this repo.
+deployed from `cloudflare.config.ts` with `--mode activation`) from the portal API in this repo.
 It handles desktop license activation for `Trackdub-gated`, and exists
 because that repo's release gate — `verify-release` — refuses to package a
 build while
@@ -69,10 +69,9 @@ confirms payment out of band and mints.
 
 ## Runbook: keys, D1, domains
 
-**The private key never lives in any repo.** It exists on your machine only
-long enough to (a) hand its public half to `add-key`, and (b) pipe its
-private half into `wrangler secret put`; delete the local file afterward and
-keep a copy only in whatever secrets manager you use.
+**The private key never lives in any repo.** Keep the PEM and the generated
+secrets files outside the checkout with restricted permissions. Retain the
+private key only in your approved secrets manager after bootstrap.
 
 ### 1. Generate keys (in `Trackdub-gated`)
 
@@ -87,22 +86,36 @@ dotnet run --project tools/Trackdub.Licensing.Tooling -- \
 Production and staging must use **different** keys — a staging-signed token
 must never verify against the production trust ring.
 
-### 2. Upload secrets (in this repo)
+### 2. Prepare separate secrets files (first bootstrap)
+
+Do not run `cf workers secrets update` before the first deployment: that
+command requires the named Worker to already exist. Instead, package each
+Worker's signing key and a separate admin token in a private JSON file and
+include it in the initial deploy in step 4.
+
+Run from a shell with `jq` and `openssl`. Keep the generated admin tokens in
+your approved secrets manager for later operator calls.
 
 ```bash
-wrangler secret put SIGNING_KEY --config wrangler.activation.jsonc \
-  < ~/trackdub-keys-tmp/trackdub-prod-2026-08b.private.pem
-wrangler secret put ADMIN_API_TOKEN --config wrangler.activation.jsonc
-# paste output of: openssl rand -hex 32
-
-wrangler secret put SIGNING_KEY --config wrangler.activation.staging.jsonc \
-  < ~/trackdub-keys-tmp/trackdub-staging-2026-08b.private.pem
-wrangler secret put ADMIN_API_TOKEN --config wrangler.activation.staging.jsonc
+(
+  set -euo pipefail
+  umask 077
+  for environment in prod staging; do
+    pem="$HOME/trackdub-keys-tmp/trackdub-${environment}-2026-08b.private.pem"
+    openssl rand -hex 32 | jq -eR --rawfile signing_key "$pem" \
+      '{SIGNING_KEY: $signing_key, ADMIN_API_TOKEN: .}' \
+      > "$HOME/trackdub-keys-tmp/activation-${environment}.secrets.json"
+  done
+)
 ```
 
+For a Worker that already exists, `cf workers secrets update` can update an
+existing secret independently. Do not use that shortcut to rotate a signing
+key out of sequence with its public key and key ID.
+
 `SIGNING_KEY_ID` is **not** a secret — it's a public identifier that appears
-in every issued token's plaintext claims. It's set as a plain `vars` entry in
-`wrangler.activation.jsonc` / `wrangler.activation.staging.jsonc`; update it
+in every issued token's plaintext claims. It's set as a `bindings.text(...)` entry in
+`cloudflare.config.ts` (`activationWorker` / `activationStagingWorker`); update it
 there (and redeploy) as the last step of key rotation, once the trust ring's
 `CurrentKeyId` has already been flipped to the new key.
 
@@ -126,8 +139,8 @@ on deploy, given an active zone with no conflicting CNAME already on that
 hostname.
 
 ```bash
-npm run deploy:activation
-npm run deploy:activation:staging
+npm run deploy:activation -- --secrets-file "$HOME/trackdub-keys-tmp/activation-prod.secrets.json"
+npm run deploy:activation:staging -- --secrets-file "$HOME/trackdub-keys-tmp/activation-staging.secrets.json"
 ```
 
 **This ordering (deploy before trust ring) is only correct for a first-time
@@ -159,11 +172,11 @@ dotnet run --project tools/Trackdub.Licensing.Tooling -- add-key \
 Keep any prior key's entry in the ring — don't delete a key that may have
 signed a still-valid token.
 
-### 6. Shred local private keys
+### 6. Clean up the temporary secret material
 
-```bash
-shred -u ~/trackdub-keys-tmp/*.private.pem 2>/dev/null || rm -P ~/trackdub-keys-tmp/*.private.pem
-```
+After saving the secrets in the approved secrets manager and verifying the
+deployment, clean up the two temporary secrets JSON files along with the
+private PEMs. Treat every copy of these files as credential material.
 
 ### Verifying end to end
 

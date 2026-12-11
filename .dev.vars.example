@@ -1,6 +1,6 @@
-# Local development secrets for `wrangler dev`.
+# Local development secrets for `cf dev`.
 # Copy to `.dev.vars` (git-ignored) and fill in real values.
-# For deployed environments, set these with `wrangler secret put <NAME>`.
+# For deployed environments, set these with `cf workers secrets update <NAME> --worker <WORKER_NAME> --type secret_text`.
 
 # Better Auth server secret — used to sign/encrypt session tokens.
 # Generate one: `openssl rand -base64 32`
