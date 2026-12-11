@@ -32,7 +32,7 @@ src/
   routes/           health, version, languages, admin (invite)
   lib/              logger, errors, crypto, static languages
   types/            Bindings + Hono Variables
-drizzle/            Generated SQL migrations (applied via `cf d1 migrations apply --dir drizzle`)
+drizzle/            Generated SQL migrations (applied via `cf d1 migrations apply <DB_ID> --dir drizzle`)
 test/               health, cors, error, auth-middleware, session
 docs/               ARCHITECTURE.md, CONTRACT-MISMATCHES.md
 ```
