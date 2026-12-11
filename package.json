@@ -34,6 +34,7 @@
     "better-auth": "1.6.25",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.13.8",
+    "jose": "^6.3.0",
     "present": "^1.0.0",
     "scripts": "^0.1.0",
     "zod": "^3.25.0"

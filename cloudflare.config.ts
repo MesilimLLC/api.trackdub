@@ -35,6 +35,9 @@ const portalWorker = defineWorker({
 	env: {
 		APP_ENV: bindings.text("production"),
 		PORTAL_ORIGIN: bindings.text("https://portal.trackdub.com"),
+		// COGNITO_ISSUER / COGNITO_CLIENT_ID are intentionally absent until
+		// cutover. Add both real values here; empty strings would overwrite
+		// dashboard values on every deploy.
 		DB: bindings.d1({
 			name: "trackdub_api",
 			id: "073c0238-db61-40d3-b1ee-3e7555493a72",

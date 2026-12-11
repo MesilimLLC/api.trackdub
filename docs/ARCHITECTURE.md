@@ -57,6 +57,17 @@ Every request flows through this chain (`src/index.ts`):
    errors and anything unexpected → generic 500. Stack traces are logged, never
    returned. All errors share `{ error: { code, message, requestId } }`.
 
+### Planned admin routes
+
+The portal Worker does not mount `/api/users`, `/api/licenses`, or `/api/keys`.
+`POST /api/admin/invite` still requires `ADMIN_API_TOKEN` via `requireAdminToken`.
+
+The unmounted `cognitoAdmin` middleware is available for future admin handlers.
+It requires a Cognito admin access token verified against the configured user
+pool and app client (`COGNITO_ISSUER` and `COGNITO_CLIENT_ID`). It does not
+accept Better Auth sessions. Any future session-based admin access must check
+admin privileges separately; `requireAuth` only verifies identity.
+
 ## Authentication flows
 
 ### Sign in
