@@ -1,16 +1,16 @@
-import type { Session, User } from "better-auth/types";
 import type { CognitoClaims } from "@/lib/cognito";
+import type { Session, User } from "better-auth/types";
 
 /**
  * Cloudflare bindings + injected vars available on `env`.
- * Kept in one place so `wrangler.jsonc` and code stay in sync.
+ * Kept in one place so `cloudflare.config.ts` and code stay in sync.
  */
 export interface Bindings {
   // --- D1 / R2 bindings ---
   DB: D1Database;
   MEDIA: R2Bucket;
 
-  // --- Public configuration (wrangler.jsonc `vars`) ---
+  // --- Public configuration (`cloudflare.config.ts` bindings.text) ---
   APP_ENV: string;
   PORTAL_ORIGIN: string;
   /** Set to "true" only while a real dub queue consumer is deployed. */
@@ -18,10 +18,10 @@ export interface Bindings {
 
   /** Cognito user pool issuer, e.g. https://cognito-idp.<region>.amazonaws.com/<poolId>. */
   COGNITO_ISSUER?: string;
-  /** Cognito app client id the access tokens must be issued to. */
+  /** Cognito app client ID the access tokens must be issued to. */
   COGNITO_CLIENT_ID?: string;
 
-  // --- Secrets (.dev.vars locally, `wrangler secret put` deployed) ---
+  // --- Secrets (.dev.vars locally, `cf workers secrets update` deployed) ---
   BETTER_AUTH_SECRET: string;
   ADMIN_API_TOKEN: string;
   /** Optional — when absent, password-reset emails are logged but not sent. */

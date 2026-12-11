@@ -14,8 +14,8 @@ export const status = new Hono<ActivationEnv>();
  *
  * The reference implementation this was ported from used `GET
  * /status?key=<license_key>`. Changed to POST + JSON body here: Cloudflare
- * Workers Observability (`"observability": {"enabled": true}` in both
- * wrangler configs) captures full request URLs including query strings, so a
+ * Workers Observability (`observability: { enabled: true }` in
+ * `cloudflare.config.ts`) captures full request URLs including query strings, so a
  * GET would put every raw license key into observability logs for anyone
  * with log access to read and reuse — the exact thing every other route
  * avoids by taking `key` in the body. Safe to change since nothing shipped

@@ -1,23 +1,24 @@
-import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import path from "node:path";
 import { TEST_SIGNING_KEY_PEM } from "./test/activation/test-keys";
 
 /**
  * Runs the activation Worker's tests inside the real workerd runtime, using
- * bindings from wrangler.activation.jsonc. Separate from vitest.config.ts
- * (the portal's) because the two Workers have entirely disjoint bindings and
- * migrations dirs — see src/activation/types.ts.
+ * bindings from cloudflare.config.ts (mode: "activation"). Separate from
+ * vitest.config.ts (the portal's) because the two Workers have entirely
+ * disjoint bindings and migrations dirs — see src/activation/types.ts.
  *
  * The signing keypair lives in test/activation/test-keys.ts, a plain module
- * with no vite/vitest-pool-workers imports, so test files (which run inside
- * workerd) can import the public half without pulling Node-only build
+ * with no vite/@cloudflare/vitest-plugin imports, so test files (which run
+ * inside workerd) can import the public half without pulling Node-only build
  * tooling into the worker bundle.
  */
 export default defineConfig(async () => {
   const migrations = await readD1Migrations(path.join(__dirname, "drizzle-activation"));
 
   return {
+    mode: "activation",
     resolve: {
       alias: {
         "@": path.resolve(__dirname, "src"),
@@ -25,7 +26,7 @@ export default defineConfig(async () => {
     },
     plugins: [
       cloudflareTest({
-        wrangler: { configPath: "./wrangler.activation.jsonc" },
+        config: true,
         miniflare: {
           bindings: {
             APP_ENV: "development",
