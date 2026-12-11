@@ -2,20 +2,20 @@ import type { Session, User } from "better-auth/types";
 
 /**
  * Cloudflare bindings + injected vars available on `env`.
- * Kept in one place so `wrangler.jsonc` and code stay in sync.
+ * Kept in one place so `cloudflare.config.ts` and code stay in sync.
  */
 export interface Bindings {
   // --- D1 / R2 bindings ---
   DB: D1Database;
   MEDIA: R2Bucket;
 
-  // --- Public configuration (wrangler.jsonc `vars`) ---
+  // --- Public configuration (`cloudflare.config.ts` bindings.text) ---
   APP_ENV: string;
   PORTAL_ORIGIN: string;
   /** Set to "true" only while a real dub queue consumer is deployed. */
   DUB_PROCESSOR_ENABLED?: string;
 
-  // --- Secrets (.dev.vars locally, `wrangler secret put` deployed) ---
+  // --- Secrets (.dev.vars locally, `cf workers secrets update` deployed) ---
   BETTER_AUTH_SECRET: string;
   ADMIN_API_TOKEN: string;
   /** Optional — when absent, password-reset emails are logged but not sent. */

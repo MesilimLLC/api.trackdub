@@ -2,8 +2,7 @@ import { defineConfig } from "drizzle-kit";
 
 /**
  * Drizzle Kit config. Generates SQL migrations from src/db/schema.ts into
- * ./drizzle, which is also the Wrangler `migrations_dir` so `wrangler d1
- * migrations apply` runs them against D1.
+ * ./drizzle, applied via `cf d1 migrations apply <DB_ID> --dir drizzle`.
  */
 export default defineConfig({
   dialect: "sqlite",

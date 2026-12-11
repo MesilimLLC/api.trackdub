@@ -1,7 +1,7 @@
 # Activation service contract
 
 `src/activation/` is a **separate Cloudflare Worker** (`trackdub-activation`,
-deployed from `wrangler.activation.jsonc`) from the portal API in this repo.
+deployed from `cloudflare.config.ts` with `--mode activation`) from the portal API in this repo.
 It handles desktop license activation for `Trackdub-gated`, and exists
 because that repo's release gate — `verify-release` — refuses to package a
 build while
@@ -71,7 +71,7 @@ confirms payment out of band and mints.
 
 **The private key never lives in any repo.** It exists on your machine only
 long enough to (a) hand its public half to `add-key`, and (b) pipe its
-private half into `wrangler secret put`; delete the local file afterward and
+private half into `cf workers secrets update`; delete the local file afterward and
 keep a copy only in whatever secrets manager you use.
 
 ### 1. Generate keys (in `Trackdub-gated`)
@@ -90,19 +90,19 @@ must never verify against the production trust ring.
 ### 2. Upload secrets (in this repo)
 
 ```bash
-wrangler secret put SIGNING_KEY --config wrangler.activation.jsonc \
+npx cf workers secrets update SIGNING_KEY --worker trackdub-activation --type secret_text \
   < ~/trackdub-keys-tmp/trackdub-prod-2026-08b.private.pem
-wrangler secret put ADMIN_API_TOKEN --config wrangler.activation.jsonc
+npx cf workers secrets update ADMIN_API_TOKEN --worker trackdub-activation --type secret_text
 # paste output of: openssl rand -hex 32
 
-wrangler secret put SIGNING_KEY --config wrangler.activation.staging.jsonc \
+npx cf workers secrets update SIGNING_KEY --worker trackdub-activation-staging --type secret_text \
   < ~/trackdub-keys-tmp/trackdub-staging-2026-08b.private.pem
-wrangler secret put ADMIN_API_TOKEN --config wrangler.activation.staging.jsonc
+npx cf workers secrets update ADMIN_API_TOKEN --worker trackdub-activation-staging --type secret_text
 ```
 
 `SIGNING_KEY_ID` is **not** a secret — it's a public identifier that appears
-in every issued token's plaintext claims. It's set as a plain `vars` entry in
-`wrangler.activation.jsonc` / `wrangler.activation.staging.jsonc`; update it
+in every issued token's plaintext claims. It's set as a `bindings.text(...)` entry in
+`cloudflare.config.ts` (`activationWorker` / `activationStagingWorker`); update it
 there (and redeploy) as the last step of key rotation, once the trust ring's
 `CurrentKeyId` has already been flipped to the new key.
 

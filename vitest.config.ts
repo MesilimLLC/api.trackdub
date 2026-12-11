@@ -1,12 +1,12 @@
-import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import path from "node:path";
 
 /**
- * Runs tests inside the real workerd runtime via the vitest-pool-workers Vite
- * plugin, with bindings from wrangler.jsonc. Migrations are read from
- * ./drizzle at config time (Node context) and compiled into the test worker;
- * a setup hook (test/apply-migrations.ts) applies them to the isolated
+ * Runs tests inside the real workerd runtime via the @cloudflare/vitest-plugin
+ * Vite plugin, with bindings from cloudflare.config.ts. Migrations are read
+ * from ./drizzle at config time (Node context) and compiled into the test
+ * worker; a setup hook (test/apply-migrations.ts) applies them to the isolated
  * per-run D1 so auth flows hit a real SQLite schema.
  */
 export default defineConfig(async () => {
@@ -21,7 +21,7 @@ export default defineConfig(async () => {
     define: { __TEST_MIGRATIONS__: JSON.stringify(migrations) },
     plugins: [
       cloudflareTest({
-        wrangler: { configPath: "./wrangler.jsonc" },
+        config: true,
         miniflare: {
           bindings: {
             APP_ENV: "development",

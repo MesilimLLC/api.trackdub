@@ -1,10 +1,10 @@
-/// <reference types="@cloudflare/vitest-pool-workers/types" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 
 // `cloudflare:test`'s `env` is typed as `Cloudflare.Env` (the same global the
-// generated `wrangler types` output augments). Declare it here so tests don't
-// depend on a `wrangler types` run, and add the injected migrations array used
+// generated `cf workers types` output augments). Declare it here so tests don't
+// depend on a `cf workers types` run, and add the injected migrations array used
 // by the setup hook.
-import type { D1Migration } from "@cloudflare/vitest-pool-workers/config";
+import type { D1Migration } from "@cloudflare/vitest-plugin";
 import type { Bindings } from "@/types/env";
 
 declare global {

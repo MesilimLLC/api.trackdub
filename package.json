@@ -20,11 +20,11 @@
     "dev:activation:local": "cf dev --mode activation-local --port 8787",
     "deploy:activation": "cf deploy --mode activation",
     "deploy:activation:staging": "cf deploy --mode activation-staging",
-    "test:activation": "vitest run --config vitest.activation.config.ts",
-    "test:activation:watch": "vitest --config vitest.activation.config.ts",
+    "test:activation": "vitest run --config vitest.activation.config.ts --mode activation",
+    "test:activation:watch": "vitest --config vitest.activation.config.ts --mode activation",
     "db:generate:activation": "drizzle-kit generate --config drizzle-activation.config.ts",
     "db:migrate:activation:local": "cf d1 migrations apply f95337b1-aff5-455d-a0f9-3293211b1727 --local --dir drizzle-activation",
-    "db:seed:activation:dev-license": "cf d1 query f95337b1-aff5-455d-a0f9-3293211b1727 --local --sql \"INSERT OR IGNORE INTO licenses (id, key_hash, tier, buyer_email, status, max_machines) VALUES ('00000000-0000-4000-8000-0000000dev01', '9a9409fd533db04c6c52af636bf999ff88a03f0d1e0a549244093c90ef0ca49e', 'pro', 'dev@local', 'active', 1)\"",
+    "db:seed:activation:dev-license": "cf d1 raw f95337b1-aff5-455d-a0f9-3293211b1727 --local --sql \"INSERT OR IGNORE INTO licenses (id, key_hash, tier, buyer_email, status, max_machines) VALUES ('00000000-0000-4000-8000-0000000dev01', '9a9409fd533db04c6c52af636bf999ff88a03f0d1e0a549244093c90ef0ca49e', 'pro', 'dev@local', 'active', 1)\"",
     "db:migrate:activation:remote": "cf d1 migrations apply f95337b1-aff5-455d-a0f9-3293211b1727 --dir drizzle-activation",
     "db:migrate:activation:staging:remote": "cf d1 migrations apply d694b5d9-3c04-4534-a9cd-6892967fb5ee --dir drizzle-activation",
     "test:all": "bun run test && bun run test:activation"
@@ -39,13 +39,13 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@cloudflare/vitest-plugin": "^1.11.3",
     "@cloudflare/workers-types": "5.20260922.1",
-    "cf": "^1.0.0-beta.21",
+    "cf": "^1.1.0",
     "drizzle-kit": "^0.31.10",
     "typescript": "^7.0.0",
     "vitest": "^4.1.11",
-    "wrangler": "^4.152.0"
+    "wrangler": "^4.173.1"
   },
   "allowScripts": {
     "esbuild": true,
