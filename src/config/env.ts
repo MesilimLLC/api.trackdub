@@ -30,9 +30,16 @@ const publicSchema = z.object({
     .url("PORTAL_ORIGIN must be a valid URL"),
 });
 
+export interface CognitoConfig {
+  issuer: string;
+  clientId: string;
+}
+
 export interface AppConfig {
   secrets: z.infer<typeof secretsSchema>;
   public: z.infer<typeof publicSchema>;
+  /** Present only when Cognito Bearer auth is configured. */
+  cognito: CognitoConfig | null;
   /** Origins allowed by CORS: the portal plus local dev. */
   allowedOrigins: string[];
 }
@@ -46,6 +53,25 @@ export class ConfigError extends Error {
     super(message);
     this.name = "ConfigError";
   }
+}
+
+/**
+ * Optional Cognito Bearer auth settings. Both vars set (non-empty) enables it,
+ * both unset or empty disables it, exactly one set is a configuration error.
+ */
+export function loadCognitoConfig(
+  env: Pick<Bindings, "COGNITO_ISSUER" | "COGNITO_CLIENT_ID">,
+): CognitoConfig | null {
+  const issuer = (env.COGNITO_ISSUER ?? "").trim().replace(/\/+$/, "");
+  const clientId = (env.COGNITO_CLIENT_ID ?? "").trim();
+  if (!issuer && !clientId) return null;
+  if (!issuer || !clientId) {
+    throw new ConfigError("COGNITO_ISSUER and COGNITO_CLIENT_ID must be set together");
+  }
+  if (!z.string().url().safeParse(issuer).success || !issuer.startsWith("https://")) {
+    throw new ConfigError("COGNITO_ISSUER must be an https URL");
+  }
+  return { issuer, clientId };
 }
 
 /**
@@ -71,6 +97,13 @@ export function loadConfig(env: Bindings): AppConfig {
     for (const issue of publicCfg.error.issues) issues.push(issue.message);
   }
 
+  let cognito: CognitoConfig | null = null;
+  try {
+    cognito = loadCognitoConfig(env);
+  } catch (err) {
+    issues.push(err instanceof Error ? err.message : "Invalid Cognito configuration");
+  }
+
   if (issues.length > 0 || !secrets.success || !publicCfg.success) {
     throw new ConfigError(`Invalid Worker configuration:\n- ${issues.join("\n- ")}`);
   }
@@ -78,6 +111,7 @@ export function loadConfig(env: Bindings): AppConfig {
   cached = {
     secrets: secrets.data,
     public: publicCfg.data,
+    cognito,
     allowedOrigins: [publicCfg.data.PORTAL_ORIGIN, ...LOCAL_DEV_ORIGINS],
   };
   return cached;

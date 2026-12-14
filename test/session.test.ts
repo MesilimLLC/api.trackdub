@@ -62,6 +62,28 @@ describe("session lifecycle", () => {
     expect(setCookie).not.toMatch(/Domain=/i);
   });
 
+  it("does not mount the planned admin prefixes for anonymous or signed-in users", async () => {
+    const signIn = await app.request(
+      "/api/auth/sign-in/email",
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ email: USER.email, password: USER.password }),
+      },
+      bindings,
+    );
+    expect(signIn.status).toBe(200);
+    const cookie = sessionCookieFrom(signIn);
+    if (!cookie) throw new Error("Expected a session cookie");
+
+    for (const prefix of ["/api/users", "/api/licenses", "/api/keys"]) {
+      for (const path of [prefix, `${prefix}/test-id`]) {
+        expect((await app.request(path, {}, bindings)).status).toBe(404);
+        expect((await app.request(path, { headers: { Cookie: cookie } }, bindings)).status).toBe(404);
+      }
+    }
+  });
+
   it("rejects invalid credentials", async () => {
     const res = await app.request(
       "/api/auth/sign-in/email",

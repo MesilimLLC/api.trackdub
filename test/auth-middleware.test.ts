@@ -43,6 +43,31 @@ describe("auth middleware (requireAuth)", () => {
 });
 
 describe("authorization middleware (requireAdminToken)", () => {
+  it("still provisions an invite with the operator token", async () => {
+    const res = await app.request(
+      "/api/admin/invite",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bindings.ADMIN_API_TOKEN}`,
+        },
+        body: JSON.stringify({
+          email: "operator-invite@example.com",
+          name: "Invited User",
+          password: "test-bootstrap-password",
+        }),
+      },
+      bindings,
+    );
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({
+      invited: true,
+      email: "operator-invite@example.com",
+      seeded: true,
+    });
+  });
+
   it("rejects the invite endpoint without the admin token", async () => {
     const res = await app.request(
       "/api/admin/invite",

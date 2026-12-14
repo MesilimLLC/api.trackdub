@@ -45,6 +45,8 @@ docs/               ARCHITECTURE.md, CONTRACT-MISMATCHES.md
 | `PORTAL_ORIGIN`       | public  | `cloudflare.config.ts` (`portalWorker.env`)          | Exact portal origin, e.g. `https://portal.trackdub.com`. Drives CORS + trustedOrigins. |
 | `BETTER_AUTH_SECRET`  | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. `openssl rand -base64 32`. Signs sessions. |
 | `ADMIN_API_TOKEN`     | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. Guards the invite endpoint. |
+| `COGNITO_ISSUER` | public (optional) | `cloudflare.config.ts` (`portalWorker.env`) | Cognito user pool issuer, `https://cognito-idp.<region>.amazonaws.com/<poolId>`. Set together with `COGNITO_CLIENT_ID` at cutover; omit both until then. Exactly one set fails config validation. |
+| `COGNITO_CLIENT_ID` | public (optional) | `cloudflare.config.ts` (`portalWorker.env`) | App client ID the Cognito access tokens must be issued to. |
 | `DB`                  | binding | `cloudflare.config.ts` (`bindings.d1`)               | D1 database. |
 | `MEDIA`               | binding | `cloudflare.config.ts` (`bindings.r2`)               | R2 bucket for `/api/dubs/upload` (and later download outputs). |
 
