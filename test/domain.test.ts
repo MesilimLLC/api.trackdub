@@ -190,6 +190,8 @@ describe("sanitize, catalog, artifact", () => {
   it("only accepts job-scoped artifact keys", () => {
     expect(isJobScopedArtifactKey("j1", "runs/j1/out.mp4")).toBe(true);
     expect(isJobScopedArtifactKey("j1", "runs/j1/dub..mp4")).toBe(true);
+    expect(isJobScopedArtifactKey("j1", "runs/j1/a//b.mp4")).toBe(true);
+    expect(isJobScopedArtifactKey("j1", "runs/j1/dir/")).toBe(true);
     expect(isJobScopedArtifactKey("j1", "runs/j2/out.mp4")).toBe(false);
     expect(isJobScopedArtifactKey("j1", "runs/j1/../j2/out.mp4")).toBe(false);
     expect(isJobScopedArtifactKey("j1", "/runs/j1/out.mp4")).toBe(false);

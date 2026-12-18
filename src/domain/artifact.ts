@@ -20,5 +20,5 @@ export function isJobScopedArtifactKey(jobId: string, key: string, prefix?: stri
   if (rel.length === 0) return false;
   // Reject traversal by path segment, not substring: `dub..mp4` is a valid
   // literal S3 key name, while `..` as a whole segment is not.
-  return rel.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..');
+  return rel.split('/').every((seg) => seg !== '.' && seg !== '..');
 }
