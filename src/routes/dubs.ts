@@ -1,8 +1,10 @@
 import { Hono } from "hono";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { createDb } from "@/db/client";
-import { dubJobs } from "@/db/schema";
+import { appConfig, dubJobs, entitlements, idempotency, usageRecords } from "@/db/schema";
+import { admit } from "@/domain/admission";
 import { requireAuth } from "@/middleware/auth";
 import { validate } from "@/middleware/validate";
 import { ApiError } from "@/lib/errors";
@@ -44,6 +46,7 @@ const createJobSchema = z
     sourceLanguage: z.string().trim().min(2).max(16),
     targetLanguage: z.string().trim().min(2).max(16),
     inputMediaPath: z.string().trim().min(1).max(1024),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
   .superRefine((body, ctx) => {
     if (!isKnownLanguageCode(body.sourceLanguage)) {
@@ -88,6 +91,31 @@ async function loadOwnedJob(db: ReturnType<typeof createDb>, userId: string, job
   const row = rows[0];
   if (!row) throw ApiError.notFound("Job not found");
   return row;
+}
+
+/** Returns the job a reused idempotency key already created, releasing stale claims. */
+async function findIdempotentJob(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  idemId: string,
+) {
+  const [claim] = await db
+    .select()
+    .from(idempotency)
+    .where(and(eq(idempotency.id, idemId), eq(idempotency.userId, userId)))
+    .limit(1);
+  if (!claim) return undefined;
+  const [job] = await db
+    .select()
+    .from(dubJobs)
+    .where(and(eq(dubJobs.id, claim.jobId), eq(dubJobs.userId, userId)))
+    .limit(1);
+  if (job) return job;
+  // Stale claim pointing at a nonexistent job: release it so the retry proceeds.
+  await db
+    .delete(idempotency)
+    .where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, claim.jobId)));
+  return undefined;
 }
 
 /**
@@ -213,6 +241,15 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     );
   }
 
+  // Idempotent submission: a reused key returns the original job unchanged.
+  const now = new Date();
+  let idemId: string | null = null;
+  if (body.idempotencyKey) {
+    idemId = createHash("sha256").update(`${user.id}\u0000${body.idempotencyKey}`).digest("hex");
+    const existing = await findIdempotentJob(db, user.id, idemId);
+    if (existing) return c.json(toDubJobDto(existing), 200);
+  }
+
   if (!isOwnedUploadPath(user.id, body.inputMediaPath)) {
     throw ApiError.badRequest("inputMediaPath is not an upload owned by this user");
   }
@@ -222,26 +259,94 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     throw ApiError.badRequest("inputMediaPath does not exist in media storage");
   }
 
-  const now = new Date();
-  const id = crypto.randomUUID();
+  // Admission quotas apply when an app_config row ("global") is configured.
+  const [cfgRow] = await db
+    .select()
+    .from(appConfig)
+    .where(eq(appConfig.id, "global"))
+    .limit(1);
+  if (cfgRow) {
+    const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const activeRows = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(dubJobs)
+      .where(and(eq(dubJobs.userId, user.id), inArray(dubJobs.status, ["Queued", "Running"])));
+    const todayRows = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(dubJobs)
+      .where(and(eq(dubJobs.userId, user.id), gte(dubJobs.createdAt, dayStart)));
+    let entitlement: { allowsJobs: boolean; plan: string } | undefined;
+    if (cfgRow.billingEnabled) {
+      const [ent] = await db
+        .select()
+        .from(entitlements)
+        .where(eq(entitlements.id, user.id))
+        .limit(1);
+      if (ent) entitlement = { allowsJobs: ent.allowsJobs, plan: ent.plan };
+    }
+    const decision = admit({
+      emailVerified: true,
+      active: Number(activeRows[0]?.count ?? 0),
+      createdToday: Number(todayRows[0]?.count ?? 0),
+      limits: { maxActive: cfgRow.maxActive, maxPerDay: cfgRow.maxPerDay },
+      billing: {
+        enabled: cfgRow.billingEnabled,
+        ...(entitlement ? { entitlement } : {}),
+      },
+    });
+    if (!decision.allow) {
+      throw new ApiError(403, "ADMISSION_DENIED", `Job not admitted: ${decision.reason}.`, {
+        reason: decision.reason,
+        ...(decision.plan ? { plan: decision.plan } : {}),
+      });
+    }
+  }
 
-  await db.insert(dubJobs).values({
-    id,
-    userId: user.id,
-    projectName: body.projectName,
-    sourceLanguage: body.sourceLanguage,
-    targetLanguage: body.targetLanguage,
-    status: "Queued",
-    inputMediaPath: body.inputMediaPath,
-    outputMediaPath: null,
-    progressPercent: 0,
-    currentStage: null,
-    errorMessage: null,
-    durationSeconds: null,
-    createdAt: now,
-    updatedAt: now,
-    completedAt: null,
-  });
+  const id = crypto.randomUUID();
+  if (idemId) {
+    try {
+      await db.insert(idempotency).values({
+        id: idemId,
+        userId: user.id,
+        jobId: id,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch {
+      // Lost a race with a concurrent identical submission.
+      const existing = await findIdempotentJob(db, user.id, idemId);
+      if (existing) return c.json(toDubJobDto(existing), 200);
+      throw ApiError.conflict("Idempotency key is being used by another request");
+    }
+  }
+
+  try {
+    await db.insert(dubJobs).values({
+      id,
+      userId: user.id,
+      projectName: body.projectName,
+      sourceLanguage: body.sourceLanguage,
+      targetLanguage: body.targetLanguage,
+      status: "Queued",
+      inputMediaPath: body.inputMediaPath,
+      outputMediaPath: null,
+      progressPercent: 0,
+      currentStage: null,
+      errorMessage: null,
+      durationSeconds: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    });
+  } catch (err) {
+    // Never leave a claim pointing at a job that does not exist.
+    if (idemId) {
+      await db
+        .delete(idempotency)
+        .where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, id)));
+    }
+    throw err;
+  }
 
   const row = await loadOwnedJob(db, user.id, id);
   return c.json(toDubJobDto(row), 201);
@@ -294,6 +399,20 @@ dubs.delete("/:jobId", async (c) => {
     const current = await loadOwnedJob(db, user.id, jobId);
     throw ApiError.badRequest(`Cannot cancel a job in status ${current.status}`);
   }
+
+  // Cancel made the job terminal: record usage here (no worker event follows).
+  await db
+    .insert(usageRecords)
+    .values({
+      id: updated.id,
+      userId: user.id,
+      source: updated.sourceLanguage,
+      target: updated.targetLanguage,
+      finalStatus: updated.status,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing();
 
   return c.json(toDubJobDto(updated));
 });
