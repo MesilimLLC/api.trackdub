@@ -13,7 +13,12 @@ export function normalizeArtifactPrefix(prefix?: string): string {
  */
 export function isJobScopedArtifactKey(jobId: string, key: string, prefix?: string): boolean {
   if (!jobId || !key) return false;
-  if (key.includes('..') || key.includes('\\') || key.startsWith('/')) return false;
+  if (key.includes('\\') || key.startsWith('/')) return false;
   const base = `${normalizeArtifactPrefix(prefix)}${jobId}/`;
-  return key.startsWith(base) && key.length > base.length;
+  if (!key.startsWith(base)) return false;
+  const rel = key.slice(base.length);
+  if (rel.length === 0) return false;
+  // Reject traversal by path segment, not substring: `dub..mp4` is a valid
+  // literal S3 key name, while `..` as a whole segment is not.
+  return rel.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..');
 }
