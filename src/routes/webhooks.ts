@@ -1,0 +1,178 @@
+import { Hono } from "hono";
+import { and, eq, lt, ne, or } from "drizzle-orm";
+import { createDb } from "@/db/client";
+import { billingCustomers, entitlements, stripeEvents } from "@/db/schema";
+import { foldEvents, verifyStripeSignature, type Entitlement } from "@/domain/billing";
+import { mapStripeEvent, SIGNATURE_TOLERANCE_SEC } from "@/domain/stripeWebhook";
+import { logger } from "@/lib/logger";
+import type { AppEnv } from "@/types/env";
+
+/**
+ * Inbound webhooks. Stripe is the only producer; the signature (verified over
+ * the exact raw body) is the gate, so no session auth is required.
+ */
+export const webhooks = new Hono<AppEnv>();
+
+/** A claimed event whose processing did not finish can be reclaimed after this. */
+const CLAIM_LEASE_MS = 2 * 60 * 1000;
+
+type Db = ReturnType<typeof createDb>;
+
+async function claimEvent(db: Db, eventId: string, now: Date): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await db.insert(stripeEvents).values({ id: eventId, processedAt: now, status: "claimed" });
+      return true;
+    } catch {
+      // Unique constraint: inspect the existing claim/processed row below.
+    }
+    const [row] = await db
+      .select()
+      .from(stripeEvents)
+      .where(eq(stripeEvents.id, eventId))
+      .limit(1);
+    if (!row) continue; // released between insert and read; retry the insert
+    if (row.status === "done") return false;
+    const age = now.getTime() - row.processedAt.getTime();
+    if (!Number.isFinite(age) || age < CLAIM_LEASE_MS) return false;
+    const taken = await db
+      .update(stripeEvents)
+      .set({ processedAt: now, status: "claimed" })
+      .where(
+        and(
+          eq(stripeEvents.id, eventId),
+          eq(stripeEvents.processedAt, row.processedAt),
+          ne(stripeEvents.status, "done"),
+        ),
+      )
+      .returning();
+    return taken.length > 0;
+  }
+  return false;
+}
+
+function fromRow(row: typeof entitlements.$inferSelect): Entitlement {
+  return {
+    plan: row.plan,
+    allowsJobs: row.allowsJobs,
+    ...(row.periodEnd ? { periodEnd: Math.floor(row.periodEnd.getTime() / 1000) } : {}),
+    lastEventCreated: row.lastEventCreated,
+    lastEventId: row.lastEventId,
+    subscriptionId: row.subscriptionId,
+    status: row.status,
+  };
+}
+
+/** Conditional write: only a strictly newer (created, id) may overwrite. */
+async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<boolean> {
+  const now = new Date();
+  const values = {
+    userId,
+    plan: next.plan,
+    allowsJobs: next.allowsJobs,
+    periodEnd: next.periodEnd !== undefined ? new Date(next.periodEnd * 1000) : null,
+    lastEventCreated: next.lastEventCreated,
+    lastEventId: next.lastEventId,
+    subscriptionId: next.subscriptionId,
+    status: next.status,
+    updatedAt: now,
+  };
+  const [existing] = await db
+    .select()
+    .from(entitlements)
+    .where(eq(entitlements.id, userId))
+    .limit(1);
+  if (!existing) {
+    await db
+      .insert(entitlements)
+      .values({ id: userId, createdAt: now, ...values })
+      .onConflictDoNothing();
+  }
+  const updated = await db
+    .update(entitlements)
+    .set(values)
+    .where(
+      and(
+        eq(entitlements.id, userId),
+        or(
+          lt(entitlements.lastEventCreated, next.lastEventCreated),
+          and(
+            eq(entitlements.lastEventCreated, next.lastEventCreated),
+            lt(entitlements.lastEventId, next.lastEventId),
+          ),
+        ),
+      ),
+    )
+    .returning();
+  return updated.length > 0;
+}
+
+webhooks.post("/stripe", async (c) => {
+  const secret = (c.env.STRIPE_WEBHOOK_SECRET ?? "").trim();
+  if (!secret) return c.text("webhook_not_configured", 503);
+
+  // The signature covers the exact raw bytes, so never re-serialize.
+  const rawBody = await c.req.text();
+  const signature = c.req.header("stripe-signature");
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    !signature ||
+    !verifyStripeSignature(rawBody, signature, secret, nowSec, SIGNATURE_TOLERANCE_SEC)
+  ) {
+    return c.text("invalid_signature", 400);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return c.text("invalid_payload", 400);
+  }
+  const mapped = mapStripeEvent(parsed);
+  if (!mapped) return c.text("ignored", 200);
+
+  const db = createDb(c.env.DB);
+  const eventId = mapped.event.id;
+  const now = new Date(nowSec * 1000);
+  if (!(await claimEvent(db, eventId, now))) return c.text("duplicate", 200);
+
+  try {
+    const [customer] = await db
+      .select()
+      .from(billingCustomers)
+      .where(eq(billingCustomers.stripeCustomerId, mapped.customerId))
+      .limit(1);
+    if (!customer) throw new Error("unknown_customer");
+    const [prevRow] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.id, customer.userId))
+      .limit(1);
+    const prev = prevRow ? fromRow(prevRow) : undefined;
+    const lite = {
+      ...mapped.event,
+      plan: mapped.event.plan ?? prev?.plan ?? "",
+    };
+    const next = foldEvents([lite], prev);
+    if (next && next !== prev) await putIfNewer(db, customer.userId, next);
+    await db.update(stripeEvents).set({ status: "done" }).where(eq(stripeEvents.id, eventId));
+    return c.text("ok", 200);
+  } catch (err) {
+    logger.warn("stripe webhook failed", {
+      requestId: c.get("requestId"),
+      eventId,
+      message: err instanceof Error ? err.message : "error",
+    });
+    try {
+      await db
+        .delete(stripeEvents)
+        .where(and(eq(stripeEvents.id, eventId), eq(stripeEvents.status, "claimed")));
+    } catch {
+      logger.warn("stripe webhook release failed", {
+        requestId: c.get("requestId"),
+        eventId,
+      });
+    }
+    return c.text("retry", 500);
+  }
+});

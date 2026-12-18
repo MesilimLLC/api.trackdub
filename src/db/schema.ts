@@ -170,6 +170,20 @@ export const idempotency = sqliteTable(
   (table) => [index("idempotency_user_idx").on(table.userId)],
 );
 
+/** Maps a user to their Stripe customer (one per user; customer id unique). */
+export const billingCustomers = sqliteTable(
+  "billing_customers",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => user.id, { onDelete: "cascade" }),
+    stripeCustomerId: text("stripe_customer_id").notNull().unique(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("billing_customers_stripe_idx").on(table.stripeCustomerId)],
+);
+
 export const schema = {
   user,
   session,
@@ -182,4 +196,5 @@ export const schema = {
   stripeEvents,
   usageRecords,
   idempotency,
+  billingCustomers,
 };
