@@ -168,7 +168,7 @@ const createUploadSchema = z.object({
 
 const uploadSchema = z.object({
   filePath: z.string().min(1).max(1024),
-  uploadId: z.string().regex(/^[A-Za-z0-9._~-]{1,1024}$/),
+  uploadId: z.string().min(1).max(1024), // S3 doesn't say which characters it can have
 });
 
 const partNumberSchema = z.number().int().min(1).max(MAX_DIRECT_UPLOAD_BYTES / UPLOAD_PART_BYTES);

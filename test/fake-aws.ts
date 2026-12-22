@@ -185,7 +185,7 @@ export class FakeAws {
     const key = decodeURIComponent(url.pathname.slice(1));
     const uploadId = url.searchParams.get("uploadId");
     if (request.method === "POST" && url.searchParams.has("uploads")) {
-      const id = crypto.randomUUID();
+      const id = `${crypto.randomUUID()}+/_.=`; // must survive URLs
       this.uploads.set(id, { key, parts: new Map() });
       return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
     }

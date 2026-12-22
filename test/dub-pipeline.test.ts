@@ -212,6 +212,23 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: aws.onlyJob().jobId });
   });
 
+  it("keeps an earlier submission that turns up while another one is rejected", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    const first = aws.onlyJob();
+    aws.jobs.clear(); // not listed yet
+    await elapse(job.id, 11 * MINUTE);
+    aws.fail("submitjob", { status: 400, code: "ClientException" });
+    aws.before("submitjob", async () => {
+      aws.jobs.set(first.jobId, first);
+      aws.start(first);
+      await event(first.jobId);
+    });
+    await reconcile();
+    expect(aws.count("submitjob")).toBe(2);
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchState: "submitted", batchJobId: first.jobId });
+  });
+
   it("stops the second Batch job if one was submitted twice after all", async () => {
     const job = await createJob();
     const first = aws.onlyJob();

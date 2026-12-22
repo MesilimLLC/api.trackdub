@@ -63,7 +63,7 @@ const completionSchema = z.object({
   artifacts: z.array(
     z.object({
       // A job can write anything into its own prefix: its paths must not lead to another one
-      path: z.string().min(1).max(512).refine((path) => !hasUnsafePathSegments(path)),
+      path: z.string().min(1).max(512).refine((path) => !hasUnsafePathSegments(path) && !/\p{Surrogate}/u.test(path)),
       kind: z.string(),
     }),
   ),
@@ -103,7 +103,9 @@ export class DubPipeline {
     if (!job) return; // cancelled, or submitted by another request
 
     const preset = this.presetFor(job.targetLanguage);
-    if (!preset) return this.fail(job, "This target language is not available for cloud dubbing.");
+    if (!preset) {
+      return this.fail(job, "This target language is not available for cloud dubbing.", {}, unchanged(job));
+    }
 
     let batchJobId: string;
     try {
@@ -125,7 +127,8 @@ export class DubPipeline {
       logFailure("job submission failed", job.id, err);
       if (!(err instanceof AwsError) || err.uncertain) return; // stays `submitting`
       if (err.status === 400 && !err.throttled) {
-        return this.fail(job, "The job could not be started. Please try again later.");
+        // Unless the event of an earlier submission has arrived meanwhile
+        return this.fail(job, "The job could not be started. Please try again later.", {}, unchanged(job));
       }
       await this.moveBatchState(job.id, "submitting", "submit");
       return;
