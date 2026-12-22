@@ -33,44 +33,30 @@ export const ALLOWED_MEDIA_EXTENSIONS = new Set([
 ]);
 
 /**
- * Content types we will serve from `/api/dubs/:id/download`.
- * Anything else is rejected rather than streamed with a misleading filename.
+ * Files that we serve as downloads. The type follows from the name: the content type that is stored with an object was
+ * set by a job, and must not decide how a browser treats the file.
  */
-export const ALLOWED_DOWNLOAD_CONTENT_TYPES = new Set([
-  "video/mp4",
-  "video/webm",
-  "video/quicktime",
-  "video/x-matroska",
-  "video/x-msvideo",
-  "audio/mpeg",
-  "audio/wav",
-  "audio/x-wav",
-  "audio/flac",
-  "audio/ogg",
-  "application/octet-stream",
-]);
-
-const EXTENSION_BY_CONTENT_TYPE: Record<string, string> = {
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "video/x-matroska": "mkv",
-  "video/x-msvideo": "avi",
-  "audio/mpeg": "mp3",
-  "audio/wav": "wav",
-  "audio/x-wav": "wav",
-  "audio/flac": "flac",
-  "audio/ogg": "ogg",
+const DOWNLOAD_CONTENT_TYPES: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".srt": "application/x-subrip",
 };
 
-const ALLOWED_OUTPUT_EXTENSIONS = new Set(Object.values(EXTENSION_BY_CONTENT_TYPE));
-
-/**
- * Worker request-body limit for direct multipart upload. Portal UI advertises
- * 5 GB; true multi-GB needs R2 multipart / direct-to-R2 later. Scaffold is
- * honest about the Worker bound.
- */
+/** Limit of `/api/dubs/upload`, whose files pass through the Worker. Larger files go directly to S3. */
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+/** Limit of direct uploads. The portal advertises 5 GB. */
+export const MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
+
+/** Size of every part of a direct upload but the last (S3 needs at least 5 MiB). */
+export const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
 
 const LANGUAGE_CODES = new Set(LANGUAGES.map((l) => l.code));
 
@@ -122,12 +108,12 @@ function decodeObjectKeyFully(objectKey: string): string | null {
   return null;
 }
 
-function hasUnsafePathSegments(path: string): boolean {
+export function hasUnsafePathSegments(path: string): boolean {
   return path.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
 }
 
 /**
- * True when the R2 key is under this user's upload prefix (path-traversal safe).
+ * True when the object key is under this user's upload prefix (path-traversal safe).
  *
  * Upload keys we mint are plain ASCII (`uploads/{userId}/{uuid}/{file}`). Reject
  * percent-encoding, path segments equal to `.`/`..`, backslashes, and any key
@@ -167,39 +153,25 @@ export function contentLengthExceedsUploadLimit(
   return Number.isFinite(n) && n > MAX_UPLOAD_BYTES;
 }
 
-/** Normalize and allowlist Content-Type for download responses. */
-export function isSafeDownloadContentType(contentType: string | undefined | null): boolean {
-  if (!contentType) return false;
-  const base = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  return ALLOWED_DOWNLOAD_CONTENT_TYPES.has(base);
+/** Response headers for a download, or null if we don't serve this kind of file. */
+export function downloadHeaders(
+  projectName: string,
+  objectKey: string,
+): { "content-type": string; "content-disposition": string } | null {
+  const extension = mediaExtension(objectKey);
+  const contentType = DOWNLOAD_CONTENT_TYPES[extension];
+  if (!contentType) return null;
+  const safeName = projectName.replace(/[^\w.\- ]+/g, "_").slice(0, 80) || "output";
+  return {
+    "content-type": contentType,
+    "content-disposition": `attachment; filename="${safeName}${extension}"`,
+  };
 }
 
-/**
- * Filename extension for a validated download Content-Type.
- * For `application/octet-stream`, prefer a safe extension from `objectKey`
- * when present; otherwise default to `mp4` (scaffold export shape).
- */
-export function extensionForDownloadContentType(
-  contentType: string,
-  objectKey?: string | null,
-): string {
-  const base = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (base === "application/octet-stream") {
-    if (objectKey) {
-      const fromPath = mediaExtension(objectKey).replace(/^\./, "").toLowerCase();
-      if (ALLOWED_OUTPUT_EXTENSIONS.has(fromPath)) return fromPath;
-    }
-    return "mp4";
-  }
-  return EXTENSION_BY_CONTENT_TYPE[base] ?? "bin";
-}
-
-/** Map a validated download extension back to a Content-Type. */
-export function contentTypeForDownloadExtension(ext: string): string {
-  for (const [type, mapped] of Object.entries(EXTENSION_BY_CONTENT_TYPE)) {
-    if (mapped === ext) return type;
-  }
-  return "video/mp4";
+/** Size of each part of a direct upload, in order. */
+export function uploadPartSizes(fileSize: number): number[] {
+  const count = Math.ceil(fileSize / UPLOAD_PART_BYTES);
+  return Array.from({ length: count }, (_, i) => Math.min(UPLOAD_PART_BYTES, fileSize - i * UPLOAD_PART_BYTES));
 }
 
 export interface DubJobRow {
@@ -217,6 +189,7 @@ export interface DubJobRow {
   createdAt: Date;
   updatedAt: Date;
   completedAt: Date | null;
+  subtitlesPath: string | null;
 }
 
 /** CamelCase DTO matching portal `DubJobApiDto` / CreateJobPage expectations. */
@@ -230,6 +203,7 @@ export function toDubJobDto(row: DubJobRow) {
     status: row.status,
     inputMediaPath: row.inputMediaPath,
     outputMediaPath: row.outputMediaPath,
+    hasSubtitles: row.subtitlesPath !== null,
     progressPercent: row.progressPercent,
     currentStage: row.currentStage,
     errorMessage: row.errorMessage,

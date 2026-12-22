@@ -15,6 +15,13 @@
       "when": 1789551104501,
       "tag": "0001_dub_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797929849988,
+      "tag": "0002_dub_jobs_batch",
+      "breakpoints": true
     }
   ]
 }

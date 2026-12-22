@@ -1,0 +1,688 @@
+import { env } from "cloudflare:test";
+import { eq } from "drizzle-orm";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import app from "@/index";
+import { createAuth } from "@/auth";
+import { provisionUser } from "@/auth/provision";
+import { loadConfig, loadDubConfig, __resetConfigCache } from "@/config/env";
+import { createDb } from "@/db/client";
+import { dubJobs } from "@/db/schema";
+import { DubPipeline } from "@/lib/dub-pipeline";
+import { UPLOAD_PART_BYTES } from "@/lib/dubs";
+import type { Bindings } from "@/types/env";
+import { DUB_SETTINGS, FakeAws, ROLE_ID } from "./fake-aws";
+
+const bindings: Bindings = { ...(env as unknown as Bindings), ...DUB_SETTINGS };
+const db = createDb(bindings.DB);
+const MINUTE = 60_000;
+
+interface JobDto {
+  id: string;
+  status: string;
+  progressPercent: number;
+  currentStage: string | null;
+  errorMessage: string | null;
+  outputMediaPath: string | null;
+  hasSubtitles: boolean;
+  durationSeconds: number | null;
+}
+
+let aws: FakeAws;
+let owner: { id: string; cookie: string };
+let other: { id: string; cookie: string };
+
+async function createUser(name: string): Promise<{ id: string; cookie: string }> {
+  const email = `${name}@example.com`;
+  const password = "correct-horse-battery-staple";
+  await provisionUser(createAuth(bindings), { email, name, tempPassword: password });
+  const res = await app.request(
+    "/api/auth/sign-in/email",
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) },
+    bindings,
+  );
+  const cookie = /(better-auth\.session_token=[^;]+)/.exec(res.headers.get("set-cookie") ?? "")![1]!;
+  return { id: ((await res.json()) as { user: { id: string } }).user.id, cookie };
+}
+
+beforeAll(async () => {
+  owner = await createUser("pipeline-owner");
+  other = await createUser("pipeline-other");
+});
+
+beforeEach(async () => {
+  aws = FakeAws.install();
+  await db.delete(dubJobs);
+});
+
+function call(method: string, path: string, body?: unknown, user = owner, settings: Bindings = bindings) {
+  return app.request(
+    path,
+    {
+      method,
+      headers: { Cookie: user.cookie, "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+    settings,
+  );
+}
+
+function newInput(name = "My clip (1).mp4", user = owner): string {
+  const key = `uploads/${user.id}/${crypto.randomUUID()}/${name}`;
+  aws.put(key, "media");
+  return key;
+}
+
+function create(inputMediaPath: string, values: Record<string, unknown> = {}) {
+  return call("POST", "/api/dubs/", {
+    projectName: "Demo",
+    sourceLanguage: "en",
+    targetLanguage: "es",
+    inputMediaPath,
+    ...values,
+  });
+}
+
+async function createJob(): Promise<JobDto> {
+  const res = await create(newInput());
+  expect(res.status).toBe(201);
+  return (await res.json()) as JobDto;
+}
+
+async function getJob(id: string): Promise<JobDto> {
+  const res = await call("GET", `/api/dubs/${id}`);
+  expect(res.status).toBe(200);
+  return (await res.json()) as JobDto;
+}
+
+async function row(id: string) {
+  return (await db.select().from(dubJobs).where(eq(dubJobs.id, id)))[0]!;
+}
+
+/** Makes the job look as if its last change was this long ago. */
+async function elapse(id: string, ms: number): Promise<void> {
+  const then = new Date(Date.now() - ms);
+  await db.update(dubJobs).set({ batchStateAt: then, updatedAt: then, createdAt: then }).where(eq(dubJobs.id, id));
+}
+
+const reconcile = () => app.scheduled({} as ScheduledController, bindings);
+
+function event(batchJobId: string, secret = DUB_SETTINGS.BATCH_CALLBACK_SECRET, settings: Bindings = bindings) {
+  return app.request(
+    "/api/internal/batch-events",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-trackdub-callback-secret": secret },
+      body: JSON.stringify({ eventId: crypto.randomUUID(), batchJobId }),
+    },
+    settings,
+  );
+}
+
+describe("submission", () => {
+  it("submits one Batch job with the parameters the worker expects", async () => {
+    const input = newInput();
+    const job = (await (await create(input)).json()) as JobDto;
+    const batchJob = aws.onlyJob();
+
+    expect(batchJob.jobName).toBe(`dub-${job.id}`);
+    expect(batchJob.request.jobDefinition).toBe("test-definition");
+    expect(batchJob.request.tags).toEqual({ Project: "test-project" });
+    expect(batchJob.request.parameters).toEqual({
+      INPUT_MEDIA_FILENAME: "source.mp4",
+      SOURCE_LANG: "en",
+      TARGET_LANG: "es",
+      PRESET: "preset-es",
+      SUBTITLE_FMT: "srt",
+    });
+    const [container] = batchJob.request.ecsPropertiesOverride.taskProperties[0]!.containers;
+    expect(container!.name).toBe("trackdub");
+    const environment = Object.fromEntries(container!.environment.map(({ name, value }) => [name, value]));
+    expect(environment.JOB_ID).toBe(job.id);
+    // The worker's own check (trackdub-cloud, scripts/docker/run-job-s3.sh)
+    expect(environment.INPUT_URL).toMatch(/^https:\/\/[a-z0-9.-]+\.amazonaws\.com\/[A-Za-z0-9._~%/=&?:@+,;-]+$/);
+    const url = new URL(environment.INPUT_URL!);
+    expect(decodeURIComponent(url.pathname)).toBe(`/${input}`);
+    expect(url.searchParams.get("X-Amz-Expires")).toBe("259200");
+
+    expect(await row(job.id)).toMatchObject({
+      userId: owner.id,
+      status: "Queued",
+      batchState: "submitted",
+      batchJobId: batchJob.jobId,
+    });
+  });
+
+  it("returns the active job when the same one is created again, also at the same time", async () => {
+    const input = newInput();
+    const responses = await Promise.all([create(input), create(input), create(input)]);
+    expect(responses.map((res) => res.status).sort()).toEqual([200, 200, 201]);
+    const ids = await Promise.all(responses.map(async (res) => ((await res.json()) as JobDto).id));
+    expect(new Set(ids).size).toBe(1);
+    expect(aws.jobs.size).toBe(1);
+
+    expect((await create(input, { targetLanguage: "fr" })).status).toBe(201);
+    await call("DELETE", `/api/dubs/${ids[0]}`);
+    expect((await create(input)).status).toBe(201); // the first one has ended
+    expect(aws.jobs.size).toBe(3);
+  });
+
+  it("finds the Batch job again when the answer to its submission was lost", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    expect(await row(job.id)).toMatchObject({ status: "Queued", batchState: "submitting", batchJobId: null });
+
+    await reconcile(); // too early
+    expect(aws.count("listjobs")).toBe(0);
+
+    await elapse(job.id, 3 * MINUTE);
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ batchState: "submitted", batchJobId: aws.onlyJob().jobId });
+    expect(aws.count("submitjob")).toBe(1);
+  });
+
+  it("submits again only after Batch has not known the job for a while", async () => {
+    aws.fail("submitjob", "network");
+    const job = await createJob();
+    await elapse(job.id, 3 * MINUTE);
+    await reconcile();
+    expect(aws.jobs.size).toBe(0);
+
+    await elapse(job.id, 11 * MINUTE);
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ batchState: "submitted", batchJobId: aws.onlyJob().jobId });
+  });
+
+  it("does not submit again while the lookup fails", async () => {
+    aws.fail("submitjob", { status: 500, code: "ServerException" });
+    const job = await createJob();
+    await elapse(job.id, 11 * MINUTE);
+    aws.fail("listjobs", { status: 500, code: "ServerException" });
+    await reconcile();
+    expect(aws.count("submitjob")).toBe(1);
+    expect((await row(job.id)).batchState).toBe("submitting");
+  });
+
+  it("learns the Batch job from its first event when the answer was lost", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    aws.start(aws.onlyJob());
+    expect((await event(aws.onlyJob().jobId)).status).toBe(200);
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: aws.onlyJob().jobId });
+  });
+
+  it("stops the second Batch job if one was submitted twice after all", async () => {
+    const job = await createJob();
+    const first = aws.onlyJob();
+    const second = { ...first, jobId: crypto.randomUUID() };
+    aws.jobs.set(second.jobId, second);
+    aws.start(second);
+    expect((await event(second.jobId)).status).toBe(200);
+    expect(second.terminated).toMatch(/^Cancelled by user/);
+    expect(first.terminated).toBeUndefined();
+    expect(await row(job.id)).toMatchObject({ status: "Queued", batchJobId: first.jobId });
+  });
+
+  it("retries later when Batch throttles, and fails when it rejects the job", async () => {
+    aws.fail("submitjob", { status: 400, code: "TooManyRequestsException" });
+    const throttled = await createJob();
+    expect(await row(throttled.id)).toMatchObject({ status: "Queued", batchState: "submit" });
+    await reconcile();
+    expect(await row(throttled.id)).toMatchObject({ batchState: "submitted" });
+
+    aws.fail("submitjob", { status: 400, code: "ClientException" });
+    const rejected = await createJob();
+    expect(rejected.status).toBe("Failed");
+    expect(rejected.errorMessage).toMatch(/could not be started/);
+    expect((await row(rejected.id)).batchState).toBe("settled");
+  });
+
+  it("gives up on a job that can't be submitted for an hour", async () => {
+    aws.fail("submitjob", { status: 403, code: "AccessDeniedException" });
+    const job = await createJob();
+    await elapse(job.id, 61 * MINUTE);
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Failed", batchState: "settled" });
+    expect(aws.count("submitjob")).toBe(1);
+  });
+
+  it("rejects target languages without a preset", async () => {
+    const res = await create(newInput(), { targetLanguage: "ja" });
+    expect(res.status).toBe(400);
+    expect(aws.jobs.size).toBe(0);
+  });
+
+  it("reports unavailable storage as a temporary error", async () => {
+    const input = newInput();
+    aws.fail("s3:HEAD", { status: 503, code: "SlowDown" });
+    const res = await create(input);
+    expect(res.status).toBe(503);
+    expect(await res.text()).not.toMatch(/amazonaws|SlowDown/);
+    expect(await db.select().from(dubJobs)).toEqual([]);
+  });
+});
+
+describe("progress and completion", () => {
+  it("follows a job from start to finish", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    await event(batchJob.jobId);
+    expect(await getJob(job.id)).toMatchObject({ status: "Running", progressPercent: 0 });
+
+    aws.progress(prefix, job.id, {
+      stage: "tts",
+      percentComplete: 50,
+      completedStages: ["separation", "vad", "asr", "translation"],
+      release: { releaseId: "1.2.3" },
+    });
+    expect((await getJob(job.id)).currentStage).toBeNull(); // read a moment ago
+    await elapse(job.id, 6_000);
+    expect(await getJob(job.id)).toMatchObject({ status: "Running", progressPercent: 50, currentStage: "tts" });
+    expect((await row(job.id)).releaseId).toBe("1.2.3");
+
+    aws.put(`${prefix}/output/dub.mp4`, "dub");
+    aws.put(`${prefix}/output/dub.srt`, "srt");
+    aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId);
+    expect(await getJob(job.id)).toMatchObject({
+      status: "Completed",
+      progressPercent: 100,
+      currentStage: null,
+      errorMessage: null,
+      outputMediaPath: `${prefix}/output/dub.mp4`,
+      hasSubtitles: true,
+      durationSeconds: 62,
+    });
+    expect(await row(job.id)).toMatchObject({ batchState: "settled", releaseId: "1.2.3" });
+
+    const video = await call("GET", `/api/dubs/${job.id}/download`);
+    expect(await video.text()).toBe("dub");
+    expect(video.headers.get("content-length")).toBe("3");
+    const subtitles = await call("GET", `/api/dubs/${job.id}/download?file=subtitles`);
+    expect(await subtitles.text()).toBe("srt");
+    expect(subtitles.headers.get("content-disposition")).toBe('attachment; filename="Demo.srt"');
+  });
+
+  it("ignores the progress of another job, and survives unreadable progress", async () => {
+    const job = await createJob();
+    const prefix = aws.start(aws.onlyJob());
+    await event(aws.onlyJob().jobId);
+    for (const write of [
+      () => aws.progress(prefix, "another-job", { stage: "tts", percentComplete: 90, completedStages: [] }),
+      () => aws.put(`${prefix}/progress.json`, "{"),
+      () => aws.fail("s3:GET", { status: 500, code: "InternalError" }),
+    ]) {
+      write();
+      await elapse(job.id, 6_000);
+      expect(await getJob(job.id)).toMatchObject({ status: "Running", progressPercent: 0, currentStage: null });
+    }
+  });
+
+  it.each([
+    ["names another job", { jobId: "another-job" }],
+    ["names another Batch job", { batchJobId: "another-job" }],
+    ["does not report success", { status: "failed" }],
+    ["has no video", { artifacts: [{ path: "dub.srt", kind: "subtitle" }] }],
+    ["leads outside the job's prefix", { artifacts: [{ path: "../../other/output/dub.mp4", kind: "video" }] }],
+  ])("fails a job whose complete.json %s", async (_, values) => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id, values));
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId);
+    expect(await getJob(job.id)).toMatchObject({ status: "Failed", outputMediaPath: null });
+    expect((await call("GET", `/api/dubs/${job.id}/download`)).status).toBe(409);
+  });
+
+  it("never completes a job without complete.json, whatever Batch says", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    await event(batchJob.jobId);
+    aws.put(`${prefix}/output/dub.mp4`, "partial");
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId);
+    expect((await getJob(job.id)).status).toBe("Running"); // could be a missing permission
+
+    batchJob.stoppedAt = Date.now() - 61 * MINUTE;
+    await reconcile();
+    expect(await getJob(job.id)).toMatchObject({ status: "Failed", outputMediaPath: null });
+  });
+
+  it("uses only the results of the last attempt", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const first = aws.start(batchJob, 1);
+    await event(batchJob.jobId);
+    aws.put(`${first}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 74);
+
+    batchJob.status = "RUNNABLE"; // Batch retries it
+    await reconcile();
+    expect((await getJob(job.id)).status).toBe("Queued");
+
+    const second = aws.start(batchJob, 2);
+    await event(batchJob.jobId);
+    expect((await row(job.id)).batchTaskId).toBe(second.split(":")[1]);
+    aws.put(`${second}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId);
+    expect((await getJob(job.id)).outputMediaPath).toBe(`${second}/output/dub.mp4`);
+  });
+
+  it.each([
+    [65, undefined, /audio track/],
+    [67, undefined, /contains speech/],
+    [1, undefined, /^Dubbing failed/],
+    [143, "Job attempt duration exceeded timeout", /too long/],
+  ])("explains exit code %i without internal details", async (exitCode, reason, message) => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    aws.progress(prefix, job.id, { release: { releaseId: "1.2.3" } });
+    aws.end(batchJob, exitCode, reason);
+    await event(batchJob.jobId);
+    const failed = await getJob(job.id);
+    expect(failed.status).toBe("Failed");
+    expect(failed.errorMessage).toMatch(message);
+    expect((await row(job.id)).releaseId).toBe("1.2.3");
+  });
+
+  it("explains that a job got no capacity", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    batchJob.status = "FAILED";
+    batchJob.statusReason = "MISCONFIGURATION:JOB_RESOURCE_REQUIREMENT";
+    await reconcile();
+    expect((await getJob(job.id)).errorMessage).toMatch(/no capacity/);
+  });
+});
+
+describe("events", () => {
+  it("needs the secret", async () => {
+    const job = await createJob();
+    const { jobId } = aws.onlyJob();
+    aws.start(aws.onlyJob());
+    expect((await event(jobId, "wrong")).status).toBe(401);
+    expect((await event(jobId, "")).status).toBe(401);
+    expect((await getJob(job.id)).status).toBe("Queued");
+    expect(aws.count("describejobs")).toBe(0);
+  });
+
+  it("rejects malformed events", async () => {
+    expect((await event("not-a-job-id")).status).toBe(400);
+  });
+
+  it("gives the same result for repeated, reordered and late events", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId); // SUCCEEDED arrives before RUNNING
+    const completed = await row(job.id);
+    expect(completed.status).toBe("Completed");
+
+    batchJob.status = "RUNNING"; // an outdated answer from Batch
+    await event(batchJob.jobId);
+    batchJob.status = "FAILED";
+    await event(batchJob.jobId);
+    expect(await row(job.id)).toEqual(completed);
+  });
+
+  it("accepts events for unknown and foreign jobs, and changes nothing", async () => {
+    expect(await (await event(crypto.randomUUID())).json()).toEqual({ known: false });
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    batchJob.jobQueue = "arn:aws:batch:us-east-1:123456789012:job-queue/poc";
+    aws.start(batchJob);
+    expect(await (await event(batchJob.jobId)).json()).toEqual({ known: false });
+    expect((await getJob(job.id)).status).toBe("Queued");
+  });
+
+  it("asks EventBridge to try again after a temporary problem", async () => {
+    await createJob();
+    const { jobId } = aws.onlyJob();
+    aws.fail("describejobs", { status: 500, code: "ServerException" });
+    expect((await event(jobId)).status).toBe(503);
+    expect((await event(jobId, undefined, { ...bindings, AWS_REGION: undefined })).status).toBe(503);
+  });
+
+  it("still works when new jobs are no longer accepted", async () => {
+    const job = await createJob();
+    aws.start(aws.onlyJob());
+    await event(aws.onlyJob().jobId, undefined, { ...bindings, DUB_PROCESSOR_ENABLED: undefined });
+    expect((await getJob(job.id)).status).toBe("Running");
+  });
+});
+
+describe("schedule", () => {
+  it("catches up on missed events", async () => {
+    const [done, running] = [await createJob(), await createJob()];
+    const find = (id: string) => [...aws.jobs.values()].find((job) => job.jobName === `dub-${id}`)!;
+    const prefix = aws.start(find(done.id));
+    aws.put(`${prefix}/output/complete.json`, aws.completion(find(done.id), done.id));
+    aws.end(find(done.id), 0);
+    aws.start(find(running.id), 2);
+    await reconcile();
+    expect((await getJob(done.id)).status).toBe("Completed");
+    expect((await getJob(running.id)).status).toBe("Running");
+    expect(aws.count("describejobs")).toBe(1);
+  });
+
+  it("fails a job that Batch has forgotten, but not right away", async () => {
+    const job = await createJob();
+    aws.jobs.clear();
+    await reconcile();
+    expect((await getJob(job.id)).status).toBe("Queued");
+    await elapse(job.id, 25 * 60 * MINUTE);
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Failed", batchState: "settled" });
+  });
+
+  it("does nothing without settings, and leaves jobs from before the integration alone", async () => {
+    await app.scheduled({} as ScheduledController, { ...bindings, AWS_REGION: undefined });
+    const job = await createJob();
+    await db.update(dubJobs).set({ batchState: null, batchJobId: null }).where(eq(dubJobs.id, job.id));
+    aws.calls.length = 0;
+    await reconcile();
+    expect(aws.calls).toEqual([]);
+  });
+});
+
+describe("cancellation", () => {
+  it("stops the Batch job", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    await event(batchJob.jobId);
+    expect(((await (await call("DELETE", `/api/dubs/${job.id}`)).json()) as JobDto).status).toBe("Cancelled");
+    expect(batchJob.terminated).toMatch(/^Cancelled by user/);
+
+    // The job finished before it could be stopped
+    aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 0);
+    await event(batchJob.jobId);
+    expect(await getJob(job.id)).toMatchObject({ status: "Cancelled", outputMediaPath: null });
+  });
+
+  it("wins against a result that is being applied at the same time", async () => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
+    aws.end(batchJob, 0);
+    aws.before("s3:GET", async () => {
+      expect((await call("DELETE", `/api/dubs/${job.id}`)).status).toBe(200);
+    });
+    await event(batchJob.jobId);
+    expect(await getJob(job.id)).toMatchObject({ status: "Cancelled", outputMediaPath: null });
+  });
+
+  it("tries again when the Batch job could not be stopped", async () => {
+    const job = await createJob();
+    aws.start(aws.onlyJob());
+    aws.fail("terminatejob", "network");
+    expect((await call("DELETE", `/api/dubs/${job.id}`)).status).toBe(200);
+    expect(aws.onlyJob().terminated).toBeUndefined();
+    await reconcile();
+    expect(aws.onlyJob().terminated).toMatch(/^Cancelled by user/);
+    expect((await row(job.id)).batchState).toBe("settled");
+  });
+
+  it("stops a job whose submission was still unclear", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    await call("DELETE", `/api/dubs/${job.id}`);
+    expect(aws.onlyJob().terminated).toBeUndefined();
+    await elapse(job.id, 3 * MINUTE);
+    await reconcile();
+    expect(aws.onlyJob().terminated).toMatch(/^Cancelled by user/);
+    expect(await row(job.id)).toMatchObject({ status: "Cancelled", batchState: "settled" });
+  });
+
+  it("never submits a job that was cancelled before", async () => {
+    aws.fail("submitjob", { status: 429, code: "TooManyRequestsException" });
+    const job = await createJob();
+    await call("DELETE", `/api/dubs/${job.id}`);
+    await reconcile();
+    await DubPipeline.from(bindings)!.submit(job.id);
+    expect(aws.jobs.size).toBe(0);
+    expect((await row(job.id)).batchState).toBe("settled");
+  });
+
+  it("is only for the owner", async () => {
+    const job = await createJob();
+    expect((await call("DELETE", `/api/dubs/${job.id}`, undefined, other)).status).toBe(404);
+    expect(aws.onlyJob().terminated).toBeUndefined();
+  });
+});
+
+describe("direct uploads", () => {
+  const fileSize = 2 * UPLOAD_PART_BYTES + 5;
+
+  async function startUpload() {
+    const res = await call("POST", "/api/dubs/uploads", { fileName: "Long film.mkv", fileSize });
+    expect(res.status).toBe(201);
+    return (await res.json()) as { filePath: string; uploadId: string; partSize: number; partCount: number };
+  }
+
+  it("signs parts of a fixed size and completes the upload, also twice", async () => {
+    const { filePath, uploadId, partSize, partCount } = await startUpload();
+    expect(filePath).toMatch(new RegExp(`^uploads/${owner.id}/[0-9a-f-]{36}/Long film.mkv$`));
+    expect([partSize, partCount]).toEqual([UPLOAD_PART_BYTES, 3]);
+
+    const signed = await call("POST", "/api/dubs/uploads/parts", { filePath, uploadId, fileSize, partNumbers: [1, 3] });
+    const { parts } = (await signed.json()) as { parts: { partNumber: number; size: number; url: string }[] };
+    expect(parts.map(({ partNumber, size }) => [partNumber, size])).toEqual([[1, UPLOAD_PART_BYTES], [3, 5]]);
+    const url = new URL(parts[1]!.url);
+    expect(url.searchParams.get("partNumber")).toBe("3");
+    expect(url.searchParams.get("uploadId")).toBe(uploadId);
+    expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
+    expect(url.searchParams.get("X-Amz-Expires")).toBe("3600");
+
+    const complete = { filePath, uploadId, parts: [{ partNumber: 1, etag: '"abc"' }, { partNumber: 2, etag: '"def"' }] };
+    for (let i = 0; i < 2; i++) {
+      const res = await call("POST", "/api/dubs/uploads/complete", complete);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ filePath, fileName: "Long film.mkv" });
+    }
+    expect((await create(filePath)).status).toBe(201);
+  });
+
+  it("can be aborted", async () => {
+    const { filePath, uploadId } = await startUpload();
+    expect((await call("POST", "/api/dubs/uploads/abort", { filePath, uploadId })).status).toBe(200);
+    expect(aws.uploads.size).toBe(0);
+    const parts = [{ partNumber: 1, etag: "abc" }];
+    expect((await call("POST", "/api/dubs/uploads/complete", { filePath, uploadId, parts })).status).toBe(400);
+  });
+
+  it("is only for the owner of the upload", async () => {
+    const { filePath, uploadId } = await startUpload();
+    const parts = [{ partNumber: 1, etag: "abc" }];
+    for (const [action, body] of [
+      ["parts", { filePath, uploadId, fileSize, partNumbers: [1] }],
+      ["complete", { filePath, uploadId, parts }],
+      ["abort", { filePath, uploadId }],
+    ] as const) {
+      expect((await call("POST", `/api/dubs/uploads/${action}`, body, other)).status).toBe(400);
+    }
+    expect(aws.uploads.size).toBe(1);
+  });
+
+  it.each([
+    ["uploads", { fileName: "a.mp4", fileSize: 5 * 1024 ** 3 + 1 }, 400],
+    ["uploads", { fileName: "a.mp4", fileSize: 0 }, 400],
+    ["uploads", { fileName: "a.exe", fileSize: 1 }, 415],
+    ["uploads/parts", { filePath: "x", uploadId: "a", fileSize, partNumbers: [81] }, 400],
+    ["uploads/complete", { filePath: "x", uploadId: "a", parts: [{ partNumber: 1, etag: "</ETag>" }] }, 400],
+    [
+      "uploads/complete",
+      { filePath: "x", uploadId: "a", parts: [{ partNumber: 2, etag: "a" }, { partNumber: 1, etag: "a" }] },
+      400,
+    ],
+  ])("rejects invalid input: %s %j", async (path, body, status) => {
+    expect((await call("POST", `/api/dubs/${path}`, body)).status).toBe(status);
+    expect(aws.calls).toEqual([]);
+  });
+
+  it("rejects a part that the file doesn't have", async () => {
+    const { filePath, uploadId } = await startUpload();
+    const body = { filePath, uploadId, fileSize, partNumbers: [4] };
+    expect((await call("POST", "/api/dubs/uploads/parts", body)).status).toBe(400);
+  });
+
+  it("needs a session and an enabled processor", async () => {
+    const body = { fileName: "a.mp4", fileSize: 1 };
+    expect((await call("POST", "/api/dubs/uploads", body, { id: "", cookie: "" })).status).toBe(401);
+    const disabled = { ...bindings, DUB_PROCESSOR_ENABLED: "false" };
+    expect((await call("POST", "/api/dubs/uploads", body, owner, disabled)).status).toBe(503);
+  });
+});
+
+describe("download URLs", () => {
+  it("are short-lived, and only for the owner of a completed job", async () => {
+    const job = await createJob();
+    const path = `/api/dubs/${job.id}/download-url`;
+    expect((await call("GET", path)).status).toBe(409);
+
+    const key = `tasks/${ROLE_ID}:${"a".repeat(32)}/output/dub.mp4`;
+    await db.update(dubJobs).set({ status: "Completed", outputMediaPath: key }).where(eq(dubJobs.id, job.id));
+    expect((await call("GET", path)).status).toBe(404); // deleted by the bucket's lifecycle rule
+    aws.put(key, "dub");
+    expect((await call("GET", path, undefined, other)).status).toBe(404);
+    expect((await call("GET", `${path}?file=subtitles`)).status).toBe(404);
+
+    const res = await call("GET", path);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const url = new URL(((await res.json()) as { url: string }).url);
+    expect(decodeURIComponent(url.pathname)).toBe(`/${key}`);
+    expect(url.searchParams.get("X-Amz-Expires")).toBe("900");
+    expect(url.searchParams.get("response-content-type")).toBe("video/mp4");
+    expect(url.searchParams.get("response-content-disposition")).toBe('attachment; filename="Demo.mp4"');
+  });
+});
+
+describe("settings", () => {
+  it("are incomplete until every one is valid", () => {
+    expect(loadDubConfig(bindings)?.presets.get("es")).toBe("preset-es");
+    for (const name of Object.keys(DUB_SETTINGS).filter((key) => key !== "DUB_PROCESSOR_ENABLED")) {
+      expect(loadDubConfig({ ...bindings, [name]: undefined }), name).toBeNull();
+    }
+    // The placeholder that OpenTofu creates in EventBridge
+    expect(loadDubConfig({ ...bindings, BATCH_CALLBACK_SECRET: "unset" })).toBeNull();
+    expect(loadDubConfig({ ...bindings, DUB_PRESETS: "es=preset a" })).toBeNull();
+  });
+
+  it("must be complete when processing is enabled, and the error has no values", () => {
+    const incomplete = { ...bindings, AWS_REGION: undefined, BATCH_CALLBACK_SECRET: "short-secret" };
+    __resetConfigCache();
+    expect(() => loadConfig(incomplete)).toThrow(/AWS_REGION.*BATCH_CALLBACK_SECRET/s);
+    expect(() => loadConfig(incomplete)).not.toThrow(/short-secret/);
+    expect(() => loadConfig({ ...incomplete, DUB_PROCESSOR_ENABLED: undefined })).not.toThrow();
+    __resetConfigCache();
+  });
+});

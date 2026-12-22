@@ -1,4 +1,5 @@
-import { sqliteTable, text, integer, index } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import { sqliteTable, text, integer, index, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 /**
  * Better Auth core schema (Drizzle / SQLite for D1) plus application tables.
@@ -58,9 +59,16 @@ export const verification = sqliteTable("verification", {
 });
 
 /**
+ * - `submit`: to be submitted to Batch
+ * - `submitting`: a request was sent, and its outcome isn't recorded: the job may exist in Batch
+ * - `submitted`: `batchJobId` is known, and Batch has to be asked for its state
+ * - `settled`: nothing left to do
+ */
+export type BatchState = "submit" | "submitting" | "submitted" | "settled";
+
+/**
  * Portal cloud dub jobs. Status strings match portal `JobStatus`.
- * Processing is deferred: scaffold creates Queued rows; a later worker marks
- * Running/Completed and writes `output_media_path`. Do not fake completion.
+ * AWS Batch runs them (src/lib/dub-pipeline.ts). Do not fake completion.
  */
 export const dubJobs = sqliteTable(
   "dub_jobs",
@@ -82,11 +90,26 @@ export const dubJobs = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+    /** Where the job is on its way through Batch. Null: created before the integration, never submitted. */
+    batchState: text("batch_state").$type<BatchState>(),
+    batchStateAt: integer("batch_state_at", { mode: "timestamp_ms" }),
+    batchJobId: text("batch_job_id"),
+    /** ECS task of the latest attempt. It names the prefix with the attempt's results. */
+    batchTaskId: text("batch_task_id"),
+    /** Worker release (trackdub-cloud) that ran the latest attempt. */
+    releaseId: text("release_id"),
+    subtitlesPath: text("subtitles_path"),
   },
   (table) => [
     index("dub_jobs_user_id_idx").on(table.userId),
     index("dub_jobs_user_status_idx").on(table.userId, table.status),
     index("dub_jobs_user_created_idx").on(table.userId, table.createdAt),
+    index("dub_jobs_batch_state_idx").on(table.batchState),
+    uniqueIndex("dub_jobs_batch_job_id_idx").on(table.batchJobId),
+    // Creating the same job again while it is active returns the existing one. An upload has a path of its own.
+    uniqueIndex("dub_jobs_active_idx")
+      .on(table.userId, table.inputMediaPath, table.sourceLanguage, table.targetLanguage)
+      .where(sql`${table.batchState} is not null and ${table.status} in ('Queued', 'Running')`),
   ],
 );
 

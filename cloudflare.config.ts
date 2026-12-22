@@ -1,4 +1,4 @@
-import { bindings, defineConfig, defineWorker } from "cf/config";
+import { bindings, defineConfig, defineWorker, triggers } from "cf/config";
 
 /**
  * Secret-like files are not read by `cf` and are not part of this file:
@@ -32,18 +32,22 @@ const portalWorker = defineWorker({
 	domains: [
 		"api.trackdub.com",
 	],
+	// Reconciles dub jobs with AWS Batch. Does nothing while cloud dubbing isn't configured.
+	triggers: [
+		triggers.scheduled({ schedule: "*/5 * * * *" }),
+	],
 	env: {
 		APP_ENV: bindings.text("production"),
 		PORTAL_ORIGIN: bindings.text("https://portal.trackdub.com"),
 		// COGNITO_ISSUER / COGNITO_CLIENT_ID are intentionally absent until
 		// cutover. Add both real values here; empty strings would overwrite
 		// dashboard values on every deploy.
+		// The AWS_* and DUB_PRESETS settings and DUB_PROCESSOR_ENABLED are
+		// intentionally absent until the AWS environment is deployed and
+		// verified. See "Cloud dubbing" in README.md.
 		DB: bindings.d1({
 			name: "trackdub_api",
 			id: "073c0238-db61-40d3-b1ee-3e7555493a72",
-		}),
-		MEDIA: bindings.r2({
-			name: "trackdub-media",
 		}),
 		CF_VERSION_METADATA: bindings.versionMetadata(),
 		BETTER_AUTH_SECRET: bindings.secret(),

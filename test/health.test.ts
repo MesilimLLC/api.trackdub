@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import app from "@/index";
+import { DUB_SETTINGS } from "./fake-aws";
 import type { Bindings } from "@/types/env";
 
 const bindings = env as unknown as Bindings;
@@ -99,7 +100,7 @@ describe("health endpoints", () => {
   it("does not advertise processing when dub_jobs is missing, even with processor enabled", async () => {
     const processorBindings = {
       ...bindings,
-      DUB_PROCESSOR_ENABLED: "true",
+      ...DUB_SETTINGS,
       DB: {
         prepare: (sql: string) => {
           if (sql.includes("sqlite_master") && sql.includes("dub_jobs")) {

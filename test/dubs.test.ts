@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import app from "@/index";
 import { createAuth } from "@/auth";
 import { provisionUser } from "@/auth/provision";
@@ -7,11 +7,17 @@ import { createDb } from "@/db/client";
 import { dubJobs } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import type { Bindings } from "@/types/env";
+import { DUB_SETTINGS, FakeAws } from "./fake-aws";
 
 const bindings = {
   ...(env as unknown as Bindings),
-  DUB_PROCESSOR_ENABLED: "true",
+  ...DUB_SETTINGS,
 };
+
+let aws: FakeAws;
+beforeEach(() => {
+  aws = FakeAws.install();
+});
 
 const USER = {
   email: "dubs-user@example.com",
@@ -276,9 +282,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
     expect(create.status).toBe(201);
     const created = (await create.json()) as { id: string };
     const outputKey = `outputs/${created.id}/dubbed.mp4`;
-    await bindings.MEDIA.put(outputKey, new Uint8Array([0, 0, 0, 1, 0x67]), {
-      httpMetadata: { contentType: "video/mp4" },
-    });
+    aws.put(outputKey, new Uint8Array([0, 0, 0, 1, 0x67]), "video/mp4");
     const db = createDb(bindings.DB);
     const now = new Date();
     await db
@@ -341,13 +345,13 @@ describe("/api/dubs upload + create + list + cancel", () => {
     expect(healthBody.availablePipelines).not.toContain("dub-processing");
   });
 
-  it("rejects create when inputMediaPath is missing from R2 or owned by another user", async () => {
+  it("rejects create when inputMediaPath is missing from storage or owned by another user", async () => {
     const cookie = await signIn(USER.email, USER.password);
     const userId = await sessionUserId(cookie);
     const otherCookie = await signIn(OTHER.email, OTHER.password);
     const otherPath = await uploadMedia(otherCookie);
 
-    // Owned prefix but object absent from R2 → MEDIA.head miss branch.
+    // Owned prefix but object absent from the bucket.
     const missing = await app.request(
       "/api/dubs",
       {
@@ -452,7 +456,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
     expect(peek.status).toBe(404);
   });
 
-  it("serves download when a job is honestly Completed with R2 output", async () => {
+  it("serves download when a job is honestly Completed with output", async () => {
     const cookie = await signIn(USER.email, USER.password);
     const filePath = await uploadMedia(cookie);
 
@@ -472,12 +476,8 @@ describe("/api/dubs upload + create + list + cancel", () => {
     );
     const created = (await create.json()) as { id: string };
 
-    // Simulate a future pipeline worker writing output + marking Completed.
-    // Scaffold routes never do this themselves.
     const outputKey = `outputs/${created.id}/dubbed.mp4`;
-    await bindings.MEDIA.put(outputKey, new Uint8Array([0, 0, 0, 1, 0x67]), {
-      httpMetadata: { contentType: "video/mp4" },
-    });
+    aws.put(outputKey, new Uint8Array([0, 0, 0, 1, 0x67]), "video/mp4");
     const db = createDb(bindings.DB);
     const now = new Date();
     await db
@@ -494,18 +494,20 @@ describe("/api/dubs upload + create + list + cancel", () => {
 
     const download = await app.request(
       `/api/dubs/${created.id}/download`,
-      { headers: { Cookie: cookie } },
+      { headers: { Cookie: cookie, Origin: PORTAL } },
     bindings,
     );
     expect(download.status).toBe(200);
     expect(download.headers.get("content-disposition")).toMatch(/Ready\.mp4/);
+    // Without this, the portal can't read the file name
+    expect(download.headers.get("access-control-expose-headers")).toBe("Content-Disposition");
     expect(download.headers.get("content-type")).toBe("video/mp4");
     expect(download.headers.get("x-content-type-options")).toBe("nosniff");
     const bytes = new Uint8Array(await download.arrayBuffer());
     expect(bytes.length).toBeGreaterThan(0);
   });
 
-  it("names downloads with an extension matching the validated Content-Type", async () => {
+  it("names downloads with the extension of the output", async () => {
     const cookie = await signIn(USER.email, USER.password);
     const filePath = await uploadMedia(cookie);
 
@@ -525,9 +527,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
     );
     const created = (await create.json()) as { id: string };
     const outputKey = `outputs/${created.id}/dubbed.webm`;
-    await bindings.MEDIA.put(outputKey, new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), {
-      httpMetadata: { contentType: "video/webm" },
-    });
+    aws.put(outputKey, new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), "video/webm");
     const db = createDb(bindings.DB);
     await db
       .update(dubJobs)
@@ -601,7 +601,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
     expect(detailBody.status).toBe("Completed");
   });
 
-  it("refuses download when stored Content-Type is not a safe media type", async () => {
+  it("never serves output with the content type that is stored with it", async () => {
     const cookie = await signIn(USER.email, USER.password);
     const filePath = await uploadMedia(cookie);
 
@@ -622,9 +622,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
     const created = (await create.json()) as { id: string };
 
     const outputKey = `outputs/${created.id}/dubbed.mp4`;
-    await bindings.MEDIA.put(outputKey, "<script>alert(1)</script>", {
-      httpMetadata: { contentType: "text/html" },
-    });
+    aws.put(outputKey, "<script>alert(1)</script>", "text/html");
     const db = createDb(bindings.DB);
     await db
       .update(dubJobs)
@@ -642,7 +640,17 @@ describe("/api/dubs upload + create + list + cancel", () => {
       { headers: { Cookie: cookie } },
     bindings,
     );
-    expect(download.status).toBe(415);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-type")).toBe("video/mp4");
+    expect(download.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(download.headers.get("content-disposition")).toMatch(/^attachment;/);
+
+    await db
+      .update(dubJobs)
+      .set({ outputMediaPath: `outputs/${created.id}/page.html` })
+      .where(eq(dubJobs.id, created.id));
+    const page = await app.request(`/api/dubs/${created.id}/download`, { headers: { Cookie: cookie } }, bindings);
+    expect(page.status).toBe(415);
   });
 
   it("rejects create when inputMediaPath uses encoded path traversal", async () => {
@@ -665,7 +673,7 @@ describe("/api/dubs upload + create + list + cancel", () => {
   });
 });
 
-describe("health advertises dubs scaffold", () => {
+describe("health advertises dubs", () => {
   it("reports management and processing capabilities separately", async () => {
     const res = await app.request("/api/health", {}, bindings);
     expect(res.status).toBe(200);

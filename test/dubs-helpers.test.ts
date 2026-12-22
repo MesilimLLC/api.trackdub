@@ -1,11 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
+  MAX_DIRECT_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
+  UPLOAD_PART_BYTES,
   contentLengthExceedsUploadLimit,
-  extensionForDownloadContentType,
+  downloadHeaders,
   isOwnedUploadPath,
-  isSafeDownloadContentType,
   uploadObjectKey,
+  uploadPartSizes,
 } from "@/lib/dubs";
 
 describe("isOwnedUploadPath", () => {
@@ -63,35 +65,34 @@ describe("contentLengthExceedsUploadLimit", () => {
   });
 });
 
-describe("isSafeDownloadContentType", () => {
-  it("allowlists media types and rejects html/js", () => {
-    expect(isSafeDownloadContentType("video/mp4")).toBe(true);
-    expect(isSafeDownloadContentType("video/webm")).toBe(true);
-    expect(isSafeDownloadContentType("video/mp4; charset=utf-8")).toBe(true);
-    expect(isSafeDownloadContentType("application/octet-stream")).toBe(true);
-    expect(isSafeDownloadContentType("text/html")).toBe(false);
-    expect(isSafeDownloadContentType("text/html; charset=utf-8")).toBe(false);
-    expect(isSafeDownloadContentType("application/javascript")).toBe(false);
-    expect(isSafeDownloadContentType(null)).toBe(false);
-    expect(isSafeDownloadContentType(undefined)).toBe(false);
+describe("downloadHeaders", () => {
+  it("derives the type and the file name from the object key", () => {
+    expect(downloadHeaders("My dub", "tasks/a/output/dub.mp4")).toEqual({
+      "content-type": "video/mp4",
+      "content-disposition": 'attachment; filename="My dub.mp4"',
+    });
+    expect(downloadHeaders("x", "a/dub.webm")?.["content-type"]).toBe("video/webm");
+    expect(downloadHeaders("x", "a/dub.srt")?.["content-type"]).toBe("application/x-subrip");
+  });
+
+  it("keeps the project name from changing the header", () => {
+    expect(downloadHeaders('a"; filename="b.exe\r\nx: y', "dub.mp4")?.["content-disposition"]).toBe(
+      'attachment; filename="a_ filename_b.exe_x_ y.mp4"',
+    );
+  });
+
+  it("refuses files that aren't media", () => {
+    expect(downloadHeaders("x", "a/dub.html")).toBeNull();
+    expect(downloadHeaders("x", "a/dub")).toBeNull();
+    expect(downloadHeaders("x", "a/dub.constructor")).toBeNull();
   });
 });
 
-describe("extensionForDownloadContentType", () => {
-  it("maps validated media types to matching extensions", () => {
-    expect(extensionForDownloadContentType("video/mp4")).toBe("mp4");
-    expect(extensionForDownloadContentType("video/webm")).toBe("webm");
-    expect(extensionForDownloadContentType("video/quicktime")).toBe("mov");
-    expect(extensionForDownloadContentType("video/x-matroska")).toBe("mkv");
-    expect(extensionForDownloadContentType("audio/mpeg")).toBe("mp3");
-  });
-
-  it("uses object-key extension for octet-stream when safe", () => {
-    expect(
-      extensionForDownloadContentType("application/octet-stream", "outputs/j1/out.webm"),
-    ).toBe("webm");
-    expect(extensionForDownloadContentType("application/octet-stream", "outputs/j1/out.bin")).toBe(
-      "mp4",
-    );
+describe("uploadPartSizes", () => {
+  it("covers the whole file", () => {
+    expect(uploadPartSizes(1)).toEqual([1]);
+    expect(uploadPartSizes(UPLOAD_PART_BYTES)).toEqual([UPLOAD_PART_BYTES]);
+    expect(uploadPartSizes(2 * UPLOAD_PART_BYTES + 7)).toEqual([UPLOAD_PART_BYTES, UPLOAD_PART_BYTES, 7]);
+    expect(uploadPartSizes(MAX_DIRECT_UPLOAD_BYTES)).toHaveLength(80);
   });
 });

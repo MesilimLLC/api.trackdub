@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { ApiError, toErrorBody } from "@/lib/errors";
 import { ConfigError } from "@/config/env";
+import { AwsError } from "@/lib/aws";
 import { logger } from "@/lib/logger";
 import type { AppEnv } from "@/types/env";
 
@@ -28,6 +29,12 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
     // a generic 500 so config specifics never leak to clients.
     logger.error("configuration error", { requestId, message: err.message });
     return c.json(toErrorBody(ApiError.internal(), requestId), 500);
+  }
+
+  if (err instanceof AwsError) {
+    logger.error("AWS request failed", { requestId, message: err.message });
+    const unavailable = ApiError.serviceUnavailable("Media storage is temporarily unavailable. Please try again.");
+    return c.json(toErrorBody(unavailable, requestId), unavailable.status);
   }
 
   logger.error("unhandled error", {

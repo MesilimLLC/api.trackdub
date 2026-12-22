@@ -14,7 +14,8 @@ portal.trackdub.com                    api.trackdub.com (this Worker)
   no auth logic, no cookie reads          /api/health, /api/version
   route guards are UX only                /api/languages (public)
                                           /api/admin/invite (operator token)
-                                          /api/dubs* (session; R2 MEDIA upload)
+                                          /api/dubs* (session) ───► AWS S3 + Batch
+AWS EventBridge ───────────────────────►  /api/internal/batch-events (shared secret)
 ```
 
 There is **no auth proxy**. The browser calls the Worker directly. The Worker is
@@ -51,10 +52,10 @@ Every request flows through this chain (`src/index.ts`):
    - `/api/auth/*` → Better Auth handler (plus a `/api/auth/session` alias).
    - `/api/health*`, `/api/version`, `/api/languages` → public, no session required.
    - `/api/admin/*` → `requireAdminToken` (operator bearer token).
-   - `/api/dubs*` → `requireAuth` (session cookie). Upload writes R2 `MEDIA`;
-     create inserts a Queued `dub_jobs` row. No cloud inference yet.
-5. **error handling** — `app.onError` maps `ApiError` → its status/code, config
-   errors and anything unexpected → generic 500. Stack traces are logged, never
+   - `/api/dubs*` → `requireAuth` (session cookie). See [Cloud dubbing](#cloud-dubbing).
+   - `/api/internal/batch-events` → shared secret in `x-trackdub-callback-secret`.
+5. **error handling** — `app.onError` maps `ApiError` → its status/code, failed
+   AWS requests → 503, config errors and anything unexpected → generic 500. Stack traces are logged, never
    returned. All errors share `{ error: { code, message, requestId } }`.
 
 ### Planned admin routes
@@ -105,6 +106,67 @@ Better Auth core set (`user`, `session`, `account`, `verification`) plus
 `drizzle/` and applied with `cf d1 migrations apply ... --dir drizzle`. D1 has no interactive
 transactions; Better Auth's D1 dialect uses `batch()` for atomicity. Billing and
 API-key tables are still deferred.
+
+## Cloud dubbing
+
+`src/lib/dub-pipeline.ts` runs the jobs in `dub_jobs` on AWS Batch, and
+`src/lib/aws.ts` is the client. The AWS side is `infra/production` in
+`MesilimLLC/trackdub-cloud`. D1 says who owns a job and what the user sees; Batch says
+what happened to it.
+
+```
+browser ── POST uploads, uploads/parts ────► Worker        (signs URLs only)
+browser ── PUT parts ──────────────────────► S3 uploads/<user>/<uuid>/<file>
+browser ── POST /api/dubs ─────────────────► Worker ── SubmitJob ──► Batch
+                                                         worker ──► S3 tasks/<role>:<task>/
+EventBridge ── "job X changed" ────────────► Worker ── DescribeJobs, complete.json ──► D1
+cron, every 5 minutes ─────────────────────► Worker ── the same for every unfinished job
+```
+
+### Media
+
+| Endpoint (`/api/dubs/…`) | |
+| --- | --- |
+| `POST uploads` | `{fileName, fileSize}` → `{filePath, uploadId, partSize, partCount}`. Up to 5 GB. |
+| `POST uploads/parts` | `{filePath, uploadId, fileSize, partNumbers}` (up to 20) → `{parts: [{partNumber, size, url}]}`. The browser PUTs exactly that part of the file to each URL within 1 hour, and keeps the `ETag` of the response. |
+| `POST uploads/complete` | `{filePath, uploadId, parts: [{partNumber, etag}]}` → the same as `upload`. Can be repeated. |
+| `POST uploads/abort` | `{filePath, uploadId}` |
+| `POST upload` | Up to 100 MB, through the Worker. |
+| `GET :id/download` | The dub, or its subtitles with `?file=subtitles`, through the Worker. |
+| `GET :id/download-url` | The same as `{url}`, directly from S3 and valid for 15 minutes. |
+
+Unfinished uploads aren't stored in D1. The user's ID in the key makes an upload
+theirs. The bucket deletes unfinished uploads and, after its retention period, all media.
+
+### Submission
+
+Batch can't detect a repeated submission, so the attempt is recorded first (`batch_state`):
+
+| State | Meaning | Next |
+| --- | --- | --- |
+| `submit` | Not sent yet, or throttled. | Sent by the request, or else by the cron. |
+| `submitting` | Sent, outcome not recorded. | After 2 minutes, the cron looks for the job by its name (`dub-<id>`). It is sent again only if Batch hasn't known it for 10 minutes. |
+| `submitted` | `batch_job_id` is known. | Followed until it ends. |
+| `settled` | Nothing left to do. | |
+| null | From before the integration. | Ignored. |
+
+A unique index allows one active job per user, upload and language pair. Creating it
+again returns the active one. If a second Batch job appears for the same row anyway,
+it is stopped.
+
+### State
+
+Events only say which job changed. The state is always read from Batch, and a job that
+has ended in D1 never changes again, so lost, repeated and reordered events make no
+difference.
+
+- **Completed** needs more than `SUCCEEDED`: `complete.json`, which the worker writes
+  last, must be in the prefix of the job's last ECS task and name this job. A job can
+  only write to the prefix of its own task, so it can't complete another one.
+- **Progress** is read from `progress.json` when the user looks at a running job.
+- **Cancelled** is recorded first. Then the Batch job is stopped, by the cron if that
+  fails at first.
+- `release_id` is the worker release that ran the job.
 
 ## Testing
 
