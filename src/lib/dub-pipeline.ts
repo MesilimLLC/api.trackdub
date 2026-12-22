@@ -361,6 +361,7 @@ export class DubPipeline {
       for (const batchJob of await this.aws.describeJobs(found)) await this.apply(batchJob);
     } else if (age(job.batchStateAt) > RESUBMIT_AFTER_MS) {
       if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled");
+      else if (age(job.createdAt) > GIVE_UP_AFTER_MS) await this.giveUp(job);
       else {
         await this.moveBatchState(job.id, "submitting", "submit");
         await this.submit(job.id);

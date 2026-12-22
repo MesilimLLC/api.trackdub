@@ -245,6 +245,19 @@ describe("submission", () => {
     expect(aws.count("submitjob")).toBe(1);
   });
 
+  it("gives up when the outcome of every submission stays unknown for an hour", async () => {
+    aws.fail("submitjob", "network");
+    const job = await createJob();
+    await elapse(job.id, 61 * MINUTE);
+    aws.fail("listjobs", { status: 500, code: "ServerException" });
+    await reconcile(); // it may still be running
+    expect(await row(job.id)).toMatchObject({ status: "Queued", batchState: "submitting" });
+
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Failed", batchState: "settled" });
+    expect(aws.count("submitjob")).toBe(1);
+  });
+
   it("rejects target languages without a preset", async () => {
     const res = await create(newInput(), { targetLanguage: "ja" });
     expect(res.status).toBe(400);
