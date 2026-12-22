@@ -9,3 +9,10 @@ BETTER_AUTH_SECRET="replace-with-a-32-byte-random-secret"
 # Shared secret guarding the internal invite/create-user endpoint.
 # Generate one: `openssl rand -base64 32`
 ADMIN_API_TOKEN="replace-with-a-random-admin-token"
+
+# Cloud dubbing (optional): see "Cloud dubbing" in README.md. Never use the
+# production environment's credentials for local development.
+# AWS_ACCESS_KEY_ID=""
+# AWS_SECRET_ACCESS_KEY=""
+# Generate one: `openssl rand -hex 32`
+# BATCH_CALLBACK_SECRET=""

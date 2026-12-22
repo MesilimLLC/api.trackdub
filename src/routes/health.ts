@@ -26,13 +26,11 @@ async function pingDb(db: D1Database): Promise<boolean> {
   }
 }
 
-/** True when the dub_jobs migration is present (not just D1 reachable). */
+/** True when the latest dub_jobs migration is present (not just D1 reachable). */
 async function dubsSchemaReady(db: D1Database): Promise<boolean> {
   try {
-    const row = await db
-      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'dub_jobs' LIMIT 1")
-      .first<{ ok: number }>();
-    return row?.ok === 1;
+    await db.prepare("SELECT batch_state FROM dub_jobs LIMIT 1").first(); // the column is from migration 0002
+    return true;
   } catch (err) {
     logger.warn("dubs schema probe failed", {
       message: err instanceof Error ? err.message : String(err),

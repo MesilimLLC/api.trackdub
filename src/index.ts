@@ -11,7 +11,9 @@ import { version } from "@/routes/version";
 import { languages } from "@/routes/languages";
 import { admin } from "@/routes/admin";
 import { dubs } from "@/routes/dubs";
-import type { AppEnv } from "@/types/env";
+import { batchEvents } from "@/routes/batch-events";
+import { DubPipeline } from "@/lib/dub-pipeline";
+import type { AppEnv, Bindings } from "@/types/env";
 
 const app = new Hono<AppEnv>();
 
@@ -28,6 +30,7 @@ app.use("*", async (c, next) => {
     credentials: true,
     allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization"],
+    exposeHeaders: ["Content-Disposition"], // file name of a download
     maxAge: 86400,
   })(c, next);
 });
@@ -60,6 +63,8 @@ app.route("/api/admin", admin);
 // slashes; mount dubs at both paths and keep the dubs sub-app `strict: false`.
 app.route("/api/dubs", dubs);
 app.route("/api/dubs/", dubs);
+// Called by EventBridge, not by the portal
+app.route("/api/internal/batch-events", batchEvents);
 
 // --- 404 + centralized error handling ---
 app.notFound((c) =>
@@ -67,4 +72,9 @@ app.notFound((c) =>
 );
 app.onError(onError);
 
-export default app;
+/** Cron trigger (cloudflare.config.ts): catches up on job events that were missed. */
+async function scheduled(_controller: ScheduledController, env: Bindings): Promise<void> {
+  await DubPipeline.from(env)?.reconcile();
+}
+
+export default Object.assign(app, { scheduled });

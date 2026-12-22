@@ -6,15 +6,30 @@ import type { Session, User } from "better-auth/types";
  * Kept in one place so `cloudflare.config.ts` and code stay in sync.
  */
 export interface Bindings {
-  // --- D1 / R2 bindings ---
+  // --- D1 binding ---
   DB: D1Database;
-  MEDIA: R2Bucket;
 
   // --- Public configuration (`cloudflare.config.ts` bindings.text) ---
   APP_ENV: string;
   PORTAL_ORIGIN: string;
-  /** Set to "true" only while a real dub queue consumer is deployed. */
+  /** Set to "true" to accept uploads and jobs. Needs every setting under "Cloud dubbing". */
   DUB_PROCESSOR_ENABLED?: string;
+
+  // --- Cloud dubbing (see README.md; `tofu output api_config` in trackdub-cloud's infra/production) ---
+  AWS_REGION?: string;
+  AWS_BATCH_JOB_QUEUE?: string;
+  AWS_BATCH_JOB_DEFINITION?: string;
+  AWS_MEDIA_BUCKET?: string;
+  AWS_PROJECT_TAG?: string;
+  AWS_JOB_ROLE_ID?: string;
+  /** Model preset for each target language, e.g. "es=preset-a,zh=preset-b". */
+  DUB_PRESETS?: string;
+  /** Secret. */
+  AWS_ACCESS_KEY_ID?: string;
+  /** Secret. */
+  AWS_SECRET_ACCESS_KEY?: string;
+  /** Secret that EventBridge sends with job state changes. */
+  BATCH_CALLBACK_SECRET?: string;
 
   /** Cognito user pool issuer, e.g. https://cognito-idp.<region>.amazonaws.com/<poolId>. */
   COGNITO_ISSUER?: string;
