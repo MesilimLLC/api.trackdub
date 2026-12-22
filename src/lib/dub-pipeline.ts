@@ -219,40 +219,41 @@ export class DubPipeline {
 
   private async applyStatus(job: DubJob, batchJob: BatchJob): Promise<void> {
     const taskId = latestTaskId(batchJob);
+    const recorded = eq(dubJobs.batchJobId, batchJob.jobId); // another one can take over meanwhile
     switch (batchJob.status) {
       case "SUCCEEDED":
         await this.complete(job, batchJob, taskId);
         break;
       case "FAILED": {
-        const dub = await this.findOtherDub(batchJob);
-        if (dub) {
-          await this.updateActive(job.id, { batchJobId: dub.jobId }, eq(dubJobs.batchJobId, batchJob.jobId));
-          await this.complete(job, dub, latestTaskId(dub));
+        const other = await this.findOther(batchJob);
+        if (other) {
+          await this.updateActive(job.id, { batchJobId: other.jobId }, recorded);
+          await this.applyStatus({ ...job, batchJobId: other.jobId }, other);
         } else await this.failFrom(job, batchJob, taskId);
         break;
       }
       case "RUNNING":
         if (job.status !== "Running" || job.batchTaskId !== taskId) {
-          await this.updateActive(job.id, {
-            status: "Running",
-            batchTaskId: taskId,
-            progressPercent: 0,
-            currentStage: null,
-          });
+          await this.updateActive(
+            job.id,
+            { status: "Running", batchTaskId: taskId, progressPercent: 0, currentStage: null },
+            recorded,
+          );
         }
         break;
       default: // waiting, also before another attempt
         if (job.status !== "Queued") {
-          await this.updateActive(job.id, { status: "Queued", progressPercent: 0, currentStage: null });
+          await this.updateActive(job.id, { status: "Queued", progressPercent: 0, currentStage: null }, recorded);
         }
     }
   }
 
-  /** If a job was submitted twice, the Batch job that isn't recorded may be the one that succeeded. */
-  private async findOtherDub(failed: BatchJob): Promise<BatchJob | undefined> {
+  /** If a job was submitted twice, the Batch job that isn't recorded can still give a dub, or already has. */
+  private async findOther(failed: BatchJob): Promise<BatchJob | undefined> {
     const others = (await this.aws.findJobs(failed.jobName)).filter((jobId) => jobId !== failed.jobId);
     if (others.length === 0) return undefined;
-    return (await this.aws.describeJobs(others)).find((batchJob) => batchJob.status === "SUCCEEDED");
+    const [best] = (await this.aws.describeJobs(others)).sort((a, b) => preference(a) - preference(b));
+    return best?.status === "FAILED" ? undefined : best;
   }
 
   private async failFrom(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
@@ -265,7 +266,12 @@ export class DubPipeline {
       exitCode: lastExitCode(batchJob),
       statusReason: batchJob.statusReason,
     });
-    await this.fail(job, failureMessage(batchJob), { batchTaskId: taskId, releaseId: releaseId ?? job.releaseId });
+    await this.fail(
+      job,
+      failureMessage(batchJob),
+      { batchTaskId: taskId, releaseId: releaseId ?? job.releaseId },
+      eq(dubJobs.batchJobId, batchJob.jobId),
+    );
   }
 
   private async complete(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {

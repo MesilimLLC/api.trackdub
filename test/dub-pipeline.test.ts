@@ -284,6 +284,52 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Completed", batchState: "settled", batchJobId: other.jobId });
   });
 
+  it("goes on with the other Batch job if the recorded one fails before it", async () => {
+    const job = await createJob();
+    const recorded = aws.onlyJob();
+    aws.start(recorded);
+    await event(recorded.jobId);
+    const other = { ...recorded, jobId: crypto.randomUUID() };
+    aws.jobs.set(other.jobId, other);
+    const task = aws.start(other, 2);
+    aws.end(recorded, 1);
+    await event(recorded.jobId);
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: other.jobId });
+
+    aws.put(`${task}/output/complete.json`, aws.completion(other, job.id));
+    aws.end(other, 0);
+    await event(other.jobId);
+    expect(await row(job.id)).toMatchObject({ status: "Completed", batchJobId: other.jobId });
+  });
+
+  it("does not record a failure after another Batch job has taken over", async () => {
+    const job = await createJob();
+    const recorded = aws.onlyJob();
+    aws.start(recorded);
+    await event(recorded.jobId);
+    aws.end(recorded, 1);
+    const other = { ...recorded, jobId: crypto.randomUUID() };
+    let failureRecorded = () => {};
+    let second: Promise<unknown> | undefined;
+    // While the first event reads the progress, a second one finds the dub, and is still reading it afterwards
+    aws.before("s3:GET", async () => {
+      aws.jobs.set(other.jobId, other);
+      aws.put(`${aws.start(other, 2)}/output/complete.json`, aws.completion(other, job.id));
+      aws.end(other, 0);
+      await new Promise<void>((reading) => {
+        aws.before("s3:GET", () => {
+          reading();
+          return new Promise((resolve) => (failureRecorded = resolve));
+        });
+        second = Promise.resolve(event(recorded.jobId));
+      });
+    });
+    await event(recorded.jobId);
+    failureRecorded();
+    await second;
+    expect(await row(job.id)).toMatchObject({ status: "Completed", batchJobId: other.jobId });
+  });
+
   it.each([
     { status: 408, code: "unknown" },
     { status: 400, code: "RequestTimeout" },
