@@ -78,11 +78,12 @@ export function isAllowedMediaFileName(fileName: string): boolean {
   return ALLOWED_MEDIA_EXTENSIONS.has(mediaExtension(fileName));
 }
 
-/** Strip path separators and control chars from an uploaded file name. */
+/** Strip path separators and control chars from an uploaded file name. A long name keeps its extension. */
 export function sanitizeFileName(fileName: string): string {
   const base = fileName.replace(/[/\\]/g, "_").replace(/[^\w.\- ()[\]]+/g, "_").trim();
   if (!base || base === "." || base === "..") return "upload.bin";
-  return base.slice(0, 200);
+  const extension = mediaExtension(base);
+  return base.length <= 200 ? base : base.slice(0, 200 - extension.length).trim() + extension;
 }
 
 export function uploadObjectKey(userId: string, uploadId: string, fileName: string): string {

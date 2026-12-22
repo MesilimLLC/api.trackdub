@@ -45,7 +45,8 @@ The response also exposes `capabilities.jobIntake`, `capabilities.upload`,
 `capabilities.jobProcessing`, and `capabilities.outputDownload`. Management
 readiness only means D1 contains the job schema. Upload and job creation are
 accepted only when `DUB_PROCESSOR_ENABLED=true`; this flag must remain unset
-until the AWS Batch environment is deployed and verified with real jobs. `availablePipelines` separates
+until the AWS Batch environment is deployed and verified with real jobs. Downloads need only the AWS settings, so
+they continue while the intake is switched off. `availablePipelines` separates
 `dub-management` from `dub-processing` for the same reason.
 
 ## 5. `/api/languages` shape + coverage

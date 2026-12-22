@@ -22,6 +22,6 @@ export function dubCapabilities(env: Bindings, schemaReady: boolean): DubCapabil
     jobIntake: schemaReady && jobProcessing,
     upload: schemaReady && jobProcessing,
     jobProcessing: schemaReady && jobProcessing,
-    outputDownload: schemaReady,
+    outputDownload: schemaReady && loadDubConfig(env) !== null,
   };
 }

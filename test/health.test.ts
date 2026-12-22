@@ -63,7 +63,11 @@ describe("health endpoints", () => {
     expect(body.availablePipelines).toContain("auth");
     expect(body.availablePipelines).toContain("dub-management");
     expect(body.availablePipelines).not.toContain("dub-processing");
-    expect(body.capabilities).toEqual({
+    // Without the AWS settings, finished dubs can't be read either
+    expect(body.capabilities).toEqual({ jobIntake: false, upload: false, jobProcessing: false, outputDownload: false });
+
+    const paused = await app.request("/api/health", {}, { ...bindings, ...DUB_SETTINGS, DUB_PROCESSOR_ENABLED: "false" });
+    expect(((await paused.json()) as typeof body).capabilities).toEqual({
       jobIntake: false,
       upload: false,
       jobProcessing: false,

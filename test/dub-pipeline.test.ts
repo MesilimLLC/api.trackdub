@@ -258,6 +258,18 @@ describe("submission", () => {
     expect(aws.count("submitjob")).toBe(1);
   });
 
+  it.each([11, 61])("leaves a job to an overlapping run that has just submitted it (after %i minutes)", async (minutes) => {
+    aws.fail("submitjob", "network");
+    const job = await createJob();
+    await elapse(job.id, minutes * MINUTE);
+    aws.before("listjobs", async () => {
+      await db.update(dubJobs).set({ batchStateAt: new Date() }).where(eq(dubJobs.id, job.id));
+    });
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Queued", batchState: "submitting" });
+    expect(aws.count("submitjob")).toBe(1);
+  });
+
   it("rejects target languages without a preset", async () => {
     const res = await create(newInput(), { targetLanguage: "ja" });
     expect(res.status).toBe(400);

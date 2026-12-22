@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { loadDubConfig, type DubConfig } from "@/config/env";
 import { createDb, type Database } from "@/db/client";
@@ -203,21 +203,9 @@ export class DubPipeline {
       case "SUCCEEDED":
         await this.complete(job, batchJob, taskId);
         break;
-      case "FAILED": {
-        const progress = taskId ? await this.readProgress(job.id, taskId).catch(() => null) : null;
-        logger.warn("dub job failed", {
-          jobId: job.id,
-          batchJobId: batchJob.jobId,
-          releaseId: progress?.release?.releaseId,
-          exitCode: lastExitCode(batchJob),
-          statusReason: batchJob.statusReason,
-        });
-        await this.fail(job, failureMessage(batchJob), {
-          batchTaskId: taskId,
-          releaseId: progress?.release?.releaseId ?? job.releaseId,
-        });
+      case "FAILED":
+        await this.failFrom(job, batchJob, taskId);
         break;
-      }
       case "RUNNING":
         if (job.status !== "Running" || job.batchTaskId !== taskId) {
           await this.updateActive(job.id, {
@@ -234,6 +222,19 @@ export class DubPipeline {
         }
     }
     return true;
+  }
+
+  private async failFrom(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
+    const progress = taskId ? await this.readProgress(job.id, taskId).catch(() => null) : null;
+    const releaseId = progress?.release?.releaseId;
+    logger.warn("dub job failed", {
+      jobId: job.id,
+      batchJobId: batchJob.jobId,
+      releaseId,
+      exitCode: lastExitCode(batchJob),
+      statusReason: batchJob.statusReason,
+    });
+    await this.fail(job, failureMessage(batchJob), { batchTaskId: taskId, releaseId: releaseId ?? job.releaseId });
   }
 
   private async complete(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
@@ -271,17 +272,21 @@ export class DubPipeline {
     });
   }
 
-  private async fail(job: DubJob, errorMessage: string, values: Partial<DubJob> = {}): Promise<void> {
+  private async fail(job: DubJob, errorMessage: string, values: Partial<DubJob> = {}, condition?: SQL): Promise<void> {
     const now = new Date();
-    await this.updateActive(job.id, {
-      ...values,
-      status: "Failed",
-      currentStage: null,
-      errorMessage,
-      batchState: "settled",
-      batchStateAt: now,
-      completedAt: now,
-    });
+    await this.updateActive(
+      job.id,
+      {
+        ...values,
+        status: "Failed",
+        currentStage: null,
+        errorMessage,
+        batchState: "settled",
+        batchStateAt: now,
+        completedAt: now,
+      },
+      condition,
+    );
   }
 
   /** Reads the progress of a running job, unless it was read a moment ago. Returns the current row. */
@@ -360,10 +365,10 @@ export class DubPipeline {
     if (found.length > 0) {
       for (const batchJob of await this.aws.describeJobs(found)) await this.apply(batchJob);
     } else if (age(job.batchStateAt) > RESUBMIT_AFTER_MS) {
-      if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled");
+      if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled", unchanged(job));
       else if (age(job.createdAt) > GIVE_UP_AFTER_MS) await this.giveUp(job);
       else {
-        await this.moveBatchState(job.id, "submitting", "submit");
+        await this.moveBatchState(job.id, "submitting", "submit", unchanged(job));
         await this.submit(job.id);
       }
     }
@@ -371,8 +376,8 @@ export class DubPipeline {
 
   private async giveUp(job: DubJob): Promise<void> {
     logger.error("giving up on a job", { jobId: job.id, batchState: job.batchState, batchJobId: job.batchJobId });
-    await this.fail(job, "The job could not be run. Please try again later.");
-    await this.moveBatchState(job.id, job.batchState!, "settled"); // if it was cancelled
+    await this.fail(job, "The job could not be run. Please try again later.", {}, unchanged(job));
+    await this.moveBatchState(job.id, job.batchState!, "settled", unchanged(job)); // if it was cancelled
   }
 
   private async attempt(message: string, jobId: string | null, action: () => Promise<void>): Promise<void> {
@@ -390,22 +395,23 @@ export class DubPipeline {
   }
 
   /** The condition is part of the update, so that a job that was cancelled or has ended meanwhile stays as it is. */
-  private async updateActive(id: string, values: Partial<DubJob>): Promise<void> {
+  private async updateActive(id: string, values: Partial<DubJob>, condition?: SQL): Promise<void> {
     await this.db
       .update(dubJobs)
       .set({ ...values, updatedAt: new Date() })
-      .where(and(eq(dubJobs.id, id), inArray(dubJobs.status, ACTIVE)));
+      .where(and(eq(dubJobs.id, id), inArray(dubJobs.status, ACTIVE), condition));
   }
 
   private async moveBatchState(
     id: string,
     from: NonNullable<DubJob["batchState"]>,
     to: NonNullable<DubJob["batchState"]>,
+    condition?: SQL,
   ): Promise<void> {
     await this.db
       .update(dubJobs)
       .set({ batchState: to, batchStateAt: new Date() })
-      .where(and(eq(dubJobs.id, id), eq(dubJobs.batchState, from)));
+      .where(and(eq(dubJobs.id, id), eq(dubJobs.batchState, from), condition));
   }
 
   private taskPrefix(taskId: string): string {
@@ -415,6 +421,11 @@ export class DubPipeline {
 
 /** For the cancelling UPDATE: a job that was never submitted is settled at once. */
 export const settleIfNotSubmitted = sql`case when ${dubJobs.batchState} = 'submit' then 'settled' else ${dubJobs.batchState} end`;
+
+/** Runs of the schedule can overlap: true if no other one has submitted the job since it was read. */
+function unchanged(job: DubJob): SQL {
+  return and(eq(dubJobs.batchState, job.batchState!), eq(dubJobs.batchStateAt, job.batchStateAt!))!;
+}
 
 function age(since: Date | null): number {
   return Date.now() - (since?.getTime() ?? 0);

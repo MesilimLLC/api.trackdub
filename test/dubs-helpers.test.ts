@@ -18,6 +18,12 @@ describe("isOwnedUploadPath", () => {
     expect(isOwnedUploadPath(userId, key)).toBe(true);
   });
 
+  it("shortens long names without losing the extension or ending the key with a space", () => {
+    const name = uploadObjectKey(userId, "upload-1", `${"a".repeat(195)} long episode.mp4`).split("/").pop()!;
+    expect(name).toBe(`${"a".repeat(195)}.mp4`);
+    expect(uploadObjectKey(userId, "upload-1", `${"a".repeat(300)}.mkv`).split("/").pop()).toHaveLength(200);
+  });
+
   it("accepts filenames that contain .. as a substring, not a path segment", () => {
     expect(isOwnedUploadPath(userId, `uploads/${userId}/upload-1/take..01.wav`)).toBe(true);
   });
