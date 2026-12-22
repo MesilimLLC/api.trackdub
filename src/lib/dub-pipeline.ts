@@ -173,7 +173,20 @@ export class DubPipeline {
   /** For EventBridge: false if the job isn't one of this environment's. */
   async syncBatchJob(batchJobId: string): Promise<boolean> {
     const [batchJob] = await this.aws.describeJobs([batchJobId]);
-    return batchJob ? this.apply(batchJob) : false;
+    if (!batchJob) return false;
+    if (batchJob.status === "FAILED" && batchJob.jobName.startsWith(JOB_NAME_PREFIX)) {
+      const job = await this.load(batchJob.jobName.slice(JOB_NAME_PREFIX.length));
+      // If it was submitted twice, the other Batch job can still give a dub
+      if (job?.batchState && !job.batchJobId) await this.applyAll(await this.aws.findJobs(batchJob.jobName));
+    }
+    return this.apply(batchJob);
+  }
+
+  /** For the Batch jobs of one job. The first one applied is kept: a dub rather than a failure. */
+  private async applyAll(batchJobIds: string[]): Promise<void> {
+    if (batchJobIds.length === 0) return;
+    const batchJobs = await this.aws.describeJobs(batchJobIds);
+    for (const batchJob of batchJobs.sort((a, b) => preference(a) - preference(b))) await this.apply(batchJob);
   }
 
   /** Applies the current state of a Batch job. */
@@ -360,9 +373,7 @@ export class DubPipeline {
     if (age(job.batchStateAt) < LOOKUP_AFTER_MS) return;
     const found = await this.aws.findJobs(JOB_NAME_PREFIX + job.id);
     if (found.length > 0) {
-      // If it was submitted twice, the first one applied is kept: a dub rather than a failure
-      const batchJobs = await this.aws.describeJobs(found);
-      for (const batchJob of batchJobs.sort((a, b) => preference(a) - preference(b))) await this.apply(batchJob);
+      await this.applyAll(found);
     } else if (age(job.batchStateAt) > RESUBMIT_AFTER_MS) {
       if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled", unchanged(job));
       else if (age(job.createdAt) > GIVE_UP_AFTER_MS) await this.giveUp(job);

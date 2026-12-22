@@ -224,7 +224,12 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Queued", batchJobId: first.jobId });
   });
 
-  it.each([[["SUCCEEDED", "FAILED"]], [["FAILED", "SUCCEEDED"]]])("keeps the dub if it was submitted twice: %j", async (order) => {
+  it.each([
+    [["SUCCEEDED", "FAILED"], "schedule"],
+    [["FAILED", "SUCCEEDED"], "schedule"],
+    [["SUCCEEDED", "FAILED"], "event"],
+    [["FAILED", "SUCCEEDED"], "event"],
+  ])("keeps the dub if it was submitted twice: %j, seen by the %s", async (order, by) => {
     aws.fail("submitjob", "lost");
     const job = await createJob();
     const first = aws.onlyJob();
@@ -236,8 +241,12 @@ describe("submission", () => {
       if (succeeded) aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
       aws.end(batchJob, succeeded ? 0 : 1);
     });
-    await elapse(job.id, 3 * MINUTE);
-    await reconcile();
+    if (by === "event") {
+      expect((await event((order[0] === "FAILED" ? first : second).jobId)).status).toBe(200);
+    } else {
+      await elapse(job.id, 3 * MINUTE);
+      await reconcile();
+    }
     expect(await row(job.id)).toMatchObject({ status: "Completed", batchState: "settled" });
   });
 
@@ -306,12 +315,19 @@ describe("submission", () => {
     expect(aws.jobs.size).toBe(0);
   });
 
-  it("reports unavailable storage as a temporary error", async () => {
+  it("reports problems of the storage as such, not as a missing file", async () => {
     const input = newInput();
-    aws.fail("s3:HEAD", { status: 503, code: "SlowDown" });
-    const res = await create(input);
-    expect(res.status).toBe(503);
-    expect(await res.text()).not.toMatch(/amazonaws|SlowDown/);
+    const failures = [
+      { status: 503, code: "SlowDown" },
+      { status: 403, code: "InvalidAccessKeyId" },
+      { status: 404, code: "NoSuchBucket" },
+    ];
+    aws.fail("s3:GET", ...failures);
+    for (const { code } of failures) {
+      const res = await create(input);
+      expect(res.status).toBe(503);
+      expect(await res.text()).not.toMatch(new RegExp(`amazonaws|${code}`));
+    }
     expect(await db.select().from(dubJobs)).toEqual([]);
   });
 });
@@ -705,8 +721,8 @@ describe("direct uploads", () => {
     const complete = { filePath, uploadId, parts: [{ partNumber: 1, etag: "abc" }] };
     // S3 can also answer 200, and then report the error
     const failures = [denied, { status: 200, code: "InternalError" }, { status: 200, code: "InvalidPart" }];
-    aws.fail("s3:POST", ...failures);
-    for (const status of [503, 503, 400]) {
+    aws.fail("s3:POST", ...failures, "cut off");
+    for (const status of [503, 503, 400, 503]) {
       expect((await call("POST", "/api/dubs/uploads/complete", complete)).status).toBe(status);
     }
   });

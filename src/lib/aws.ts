@@ -75,6 +75,15 @@ function xmlValue(xml: string, tag: string): string | null {
     : value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
 }
 
+/** If the answer breaks off, the outcome is as unknown as without an answer. */
+async function readText(operation: string, response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch (err) {
+    throw new AwsError(operation, null, err instanceof Error ? err.name : "unknown");
+  }
+}
+
 /** The few S3 and Batch operations that dubbing needs. */
 export class Aws {
   private readonly client: AwsClient;
@@ -137,22 +146,29 @@ export class Aws {
   }
 
   /**
-   * Null when the object doesn't exist. This Worker may not list the bucket, so S3 answers 403 for that, as it would
-   * for a missing permission. Problems with the credentials have other codes (but a HEAD response has no code).
+   * Null when the object doesn't exist. This Worker may not list the bucket, so S3 answers "access denied" for that, as
+   * it would for a missing permission. Problems with the credentials or the bucket have other codes.
    */
   private async orMissing<T>(request: Promise<T>): Promise<T | null> {
     try {
       return await request;
     } catch (err) {
-      if (err instanceof AwsError && err.status === 404) return null;
-      if (err instanceof AwsError && err.status === 403 && /^(AccessDenied|unknown)$/.test(err.code)) return null;
+      if (err instanceof AwsError && ["NoSuchKey", "AccessDenied"].includes(err.code)) return null;
       throw err;
     }
   }
 
   async objectSize(key: string): Promise<number | null> {
-    const response = await this.orMissing(this.send("HeadObject", "s3", this.objectUrl(key), { method: "HEAD" }));
-    return response && Number(response.headers.get("content-length") ?? 0);
+    // Not HEAD: its errors have no code, so a wrong key or bucket would look like a missing object
+    const init = { method: "GET", headers: { range: "bytes=0-0" } };
+    try {
+      const response = await this.orMissing(this.send("GetObject", "s3", this.objectUrl(key), init));
+      await response?.body?.cancel();
+      return response && Number(response.headers.get("content-range")?.split("/")[1]);
+    } catch (err) {
+      if (err instanceof AwsError && err.code === "InvalidRange") return 0; // empty, so it has no first byte
+      throw err;
+    }
   }
 
   getObject(key: string): Promise<Response | null> {
@@ -175,7 +191,7 @@ export class Aws {
       method: "POST",
       headers,
     });
-    const uploadId = xmlValue(await response.text(), "UploadId");
+    const uploadId = xmlValue(await readText("CreateMultipartUpload", response), "UploadId");
     if (!uploadId) throw new AwsError("CreateMultipartUpload", response.status, "InvalidResponse");
     return uploadId;
   }
@@ -197,7 +213,7 @@ export class Aws {
       60_000,
     );
     // S3 can report an error after it has already sent the status 200
-    const text = await response.text();
+    const text = await readText("CompleteMultipartUpload", response);
     if (text.includes("<Error>")) {
       const code = xmlValue(text, "Code") ?? "unknown";
       throw new AwsError("CompleteMultipartUpload", UPLOAD_ERRORS.has(code) ? 400 : 500, code);

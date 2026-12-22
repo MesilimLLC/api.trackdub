@@ -31,8 +31,8 @@ interface SubmittedJob extends BatchJob {
   terminated?: string;
 }
 
-/** `lost`: AWS does what was asked, but the answer doesn't arrive. */
-type Failure = "network" | "lost" | { status: number; code: string };
+/** `lost`: AWS does what was asked, but the answer doesn't arrive. `cut off`: its status does, but not its body. */
+type Failure = "network" | "lost" | "cut off" | { status: number; code: string };
 
 /** S3 and Batch in memory, behind the global `fetch`. */
 export class FakeAws {
@@ -147,6 +147,9 @@ export class FakeAws {
         : new Response(`<Error><Code>${failure.code}</Code></Error>`, { status: failure.status });
     }
     const response = await (isBatch ? this.batch(operation, await request.json()) : this.s3(url, request));
+    if (failure === "cut off") {
+      return new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("connection reset")) }));
+    }
     if (failure === "lost") throw new TypeError("connection reset");
     return response;
   }
@@ -209,10 +212,15 @@ export class FakeAws {
     const object = this.objects.get(key);
     if (!object) {
       // As for a client without permission to list the bucket
-      return new Response(request.method === "HEAD" ? null : "<Error><Code>AccessDenied</Code></Error>", { status: 403 });
+      return new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 });
     }
-    return new Response(request.method === "HEAD" ? null : object.body, {
-      headers: { "content-type": object.type, "content-length": String(object.body.byteLength), etag: '"e"' },
+    const size = object.body.byteLength;
+    if (request.headers.get("range") === "bytes=0-0") {
+      if (size === 0) return new Response("<Error><Code>InvalidRange</Code></Error>", { status: 416 });
+      return new Response(object.body.slice(0, 1), { status: 206, headers: { "content-range": `bytes 0-0/${size}` } });
+    }
+    return new Response(object.body, {
+      headers: { "content-type": object.type, "content-length": String(size), etag: '"e"' },
     });
   }
 }
