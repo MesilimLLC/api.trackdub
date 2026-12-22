@@ -5,7 +5,7 @@ import type { DubConfig } from "@/config/env";
 const TIMEOUT_MS = 15_000;
 
 /**
- * A failed AWS request. `uncertain` means that AWS may still have carried it out: no response, or a server error.
+ * A failed AWS request. `uncertain` means that AWS may still have carried it out: no response, a timeout, or a server error.
  * Its message has no URL, because URLs can be pre-signed.
  */
 export class AwsError extends Error {
@@ -20,7 +20,7 @@ export class AwsError extends Error {
   }
 
   get uncertain(): boolean {
-    return this.status === null || this.status >= 500;
+    return this.status === null || this.status >= 500 || this.status === 408 || /timeout|timedout/i.test(this.code);
   }
 
   get throttled(): boolean {

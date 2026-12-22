@@ -130,7 +130,7 @@ export class DubPipeline {
         // Unless the event of an earlier submission has arrived meanwhile
         return this.fail(job, "The job could not be started. Please try again later.", {}, unchanged(job));
       }
-      await this.moveBatchState(job.id, "submitting", "submit");
+      await this.moveBatchState(job.id, "submitting", "submit", eq(dubJobs.status, "Queued"));
       return;
     }
     try {
@@ -223,9 +223,14 @@ export class DubPipeline {
       case "SUCCEEDED":
         await this.complete(job, batchJob, taskId);
         break;
-      case "FAILED":
-        await this.failFrom(job, batchJob, taskId);
+      case "FAILED": {
+        const dub = await this.findOtherDub(batchJob);
+        if (dub) {
+          await this.updateActive(job.id, { batchJobId: dub.jobId }, eq(dubJobs.batchJobId, batchJob.jobId));
+          await this.complete(job, dub, latestTaskId(dub));
+        } else await this.failFrom(job, batchJob, taskId);
         break;
+      }
       case "RUNNING":
         if (job.status !== "Running" || job.batchTaskId !== taskId) {
           await this.updateActive(job.id, {
@@ -241,6 +246,13 @@ export class DubPipeline {
           await this.updateActive(job.id, { status: "Queued", progressPercent: 0, currentStage: null });
         }
     }
+  }
+
+  /** If a job was submitted twice, the Batch job that isn't recorded may be the one that succeeded. */
+  private async findOtherDub(failed: BatchJob): Promise<BatchJob | undefined> {
+    const others = (await this.aws.findJobs(failed.jobName)).filter((jobId) => jobId !== failed.jobId);
+    if (others.length === 0) return undefined;
+    return (await this.aws.describeJobs(others)).find((batchJob) => batchJob.status === "SUCCEEDED");
   }
 
   private async failFrom(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
@@ -381,7 +393,8 @@ export class DubPipeline {
       if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled", unchanged(job));
       else if (age(job.createdAt) > GIVE_UP_AFTER_MS) await this.giveUp(job);
       else {
-        await this.moveBatchState(job.id, "submitting", "submit", unchanged(job));
+        // Not if it was cancelled meanwhile: `submitting` keeps looking for a Batch job to stop
+        await this.moveBatchState(job.id, "submitting", "submit", and(unchanged(job), eq(dubJobs.status, "Queued")));
         await this.submit(job.id);
       }
     }

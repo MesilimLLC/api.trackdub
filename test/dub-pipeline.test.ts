@@ -267,6 +267,32 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Completed", batchState: "settled" });
   });
 
+  it("takes the dub of the other Batch job if the recorded one fails later", async () => {
+    const job = await createJob();
+    const recorded = aws.onlyJob();
+    aws.start(recorded);
+    await event(recorded.jobId);
+    const other = { ...recorded, jobId: crypto.randomUUID() };
+    aws.jobs.set(other.jobId, other);
+    aws.put(`${aws.start(other, 2)}/output/complete.json`, aws.completion(other, job.id));
+    aws.end(other, 0);
+    await event(other.jobId);
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: recorded.jobId });
+
+    aws.end(recorded, 1);
+    await event(recorded.jobId);
+    expect(await row(job.id)).toMatchObject({ status: "Completed", batchState: "settled", batchJobId: other.jobId });
+  });
+
+  it.each([
+    { status: 408, code: "unknown" },
+    { status: 400, code: "RequestTimeout" },
+  ])("looks for the Batch job after a timeout: %j", async (failure) => {
+    aws.fail("submitjob", failure);
+    const job = await createJob();
+    expect(await row(job.id)).toMatchObject({ status: "Queued", batchState: "submitting" });
+  });
+
   it("does not return a job from before the integration", async () => {
     const input = newInput();
     const old = { userId: owner.id, projectName: "Old", sourceLanguage: "en", targetLanguage: "es", inputMediaPath: input };
@@ -661,6 +687,25 @@ describe("cancellation", () => {
     await reconcile();
     expect(aws.onlyJob().terminated).toMatch(/^Cancelled by user/);
     expect(await row(job.id)).toMatchObject({ status: "Cancelled", batchState: "settled" });
+  });
+
+  it("keeps looking for an earlier submission if it was cancelled during the next one", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    const first = aws.onlyJob();
+    aws.jobs.clear(); // not listed yet
+    await elapse(job.id, 11 * MINUTE);
+    aws.fail("submitjob", { status: 429, code: "TooManyRequestsException" });
+    aws.before("submitjob", async () => {
+      await call("DELETE", `/api/dubs/${job.id}`);
+    });
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Cancelled", batchState: "submitting" });
+
+    aws.jobs.set(first.jobId, first);
+    await elapse(job.id, 3 * MINUTE);
+    await reconcile();
+    expect(first.terminated).toMatch(/^Cancelled by user/);
   });
 
   it("never submits a job that was cancelled before", async () => {
