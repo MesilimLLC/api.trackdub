@@ -204,6 +204,11 @@ export class DubPipeline {
       if (!batchJob.jobQueue.endsWith(`/${this.config.jobQueue}`)) return false;
       // Batch reported the job before its ID was recorded, or a submission was repeated
       if (finished && job.batchJobId) return true;
+      if (job.batchJobId && ACTIVE.includes(job.status as (typeof ACTIVE)[number])) {
+        // Before this one is stopped as a duplicate: if the recorded one has failed, this one takes over
+        const [recorded] = await this.aws.describeJobs([job.batchJobId]);
+        if (recorded?.status === "FAILED") await this.apply(recorded);
+      }
       job = await this.adopt(job.id, batchJob.jobId);
       if (!job) return true;
     }
@@ -500,7 +505,8 @@ function failureMessage(batchJob: BatchJob): string {
     case 67:
       return "No valid dub was produced. Check that the file contains speech.";
   }
-  if (/timeout/i.test(batchJob.statusReason ?? "")) return "Dubbing took too long and was stopped.";
+  // AWS doesn't document the text
+  if (/\btimeout\b|duration exceeded/i.test(batchJob.statusReason ?? "")) return "Dubbing took too long and was stopped.";
   if (!batchJob.attempts?.length) return "There was no capacity to run the job. Please try again later.";
   return "Dubbing failed. Please try again.";
 }

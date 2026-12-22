@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "@/index";
 import { createAuth } from "@/auth";
 import { provisionUser } from "@/auth/provision";
@@ -302,6 +302,39 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Completed", batchJobId: other.jobId });
   });
 
+  it("goes on with a running duplicate if its event arrives before the failure of the recorded one", async () => {
+    const job = await createJob();
+    const recorded = aws.onlyJob();
+    const other = { ...recorded, jobId: crypto.randomUUID() };
+    aws.jobs.set(other.jobId, other);
+    aws.start(recorded);
+    aws.end(recorded, 1);
+    const prefix = aws.start(other, 2);
+    expect((await event(other.jobId)).status).toBe(200);
+    expect(other.terminated).toBeUndefined();
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: other.jobId });
+    expect((await event(recorded.jobId)).status).toBe(200); // late
+    expect((await getJob(job.id)).status).toBe("Running");
+    aws.put(`${prefix}/output/complete.json`, aws.completion(other, job.id));
+    aws.end(other, 0);
+    await event(other.jobId);
+    expect((await getJob(job.id)).status).toBe("Completed");
+  });
+
+  it("stops a running duplicate of a cancelled job, also if the recorded one has failed", async () => {
+    const job = await createJob();
+    const recorded = aws.onlyJob();
+    const other = { ...recorded, jobId: crypto.randomUUID() };
+    aws.jobs.set(other.jobId, other);
+    expect((await call("DELETE", `/api/dubs/${job.id}`)).status).toBeLessThan(300);
+    aws.start(recorded);
+    aws.end(recorded, 143);
+    aws.start(other, 2);
+    await event(other.jobId);
+    expect(other.terminated).toMatch(/^Cancelled by user/);
+    expect((await row(job.id)).status).toBe("Cancelled");
+  });
+
   it("does not record a failure after another Batch job has taken over", async () => {
     const job = await createJob();
     const recorded = aws.onlyJob();
@@ -503,7 +536,12 @@ describe("progress and completion", () => {
     await reconcile();
     await elapse(job.id, MINUTE);
     const before = aws.count("s3:GET");
-    for (let i = 0; i < 3; i++) await getJob(job.id);
+    vi.setSystemTime(new Date()); // the time stands still, however slow the test is
+    try {
+      for (let i = 0; i < 3; i++) await getJob(job.id);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(aws.count("s3:GET")).toBe(before + 1);
   });
 
@@ -548,6 +586,7 @@ describe("progress and completion", () => {
     [67, undefined, /contains speech/],
     [1, undefined, /^Dubbing failed/],
     [143, "Job attempt duration exceeded timeout", /too long/],
+    [143, "Job attempt duration exceeded", /too long/],
   ])("explains exit code %i without internal details", async (exitCode, reason, message) => {
     const job = await createJob();
     const batchJob = aws.onlyJob();

@@ -164,7 +164,10 @@ export class Aws {
     try {
       const response = await this.orMissing(this.send("GetObject", "s3", this.objectUrl(key), init));
       await response?.body?.cancel();
-      return response && Number(response.headers.get("content-range")?.split("/")[1]);
+      if (!response) return null;
+      const size = /^bytes 0-0\/(\d+)$/.exec(response.headers.get("content-range") ?? "")?.[1];
+      if (size === undefined) throw new AwsError("GetObject", response.status, "InvalidContentRange");
+      return Number(size);
     } catch (err) {
       if (err instanceof AwsError && err.code === "InvalidRange") return 0; // empty, so it has no first byte
       throw err;
