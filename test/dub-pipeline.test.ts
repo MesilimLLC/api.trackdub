@@ -222,6 +222,34 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Queued", batchJobId: first.jobId });
   });
 
+  it.each([[["SUCCEEDED", "FAILED"]], [["FAILED", "SUCCEEDED"]]])("keeps the dub if it was submitted twice: %j", async (order) => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    const first = aws.onlyJob();
+    const second = { ...first, jobId: crypto.randomUUID() };
+    aws.jobs.set(second.jobId, second);
+    [first, second].forEach((batchJob, i) => {
+      const prefix = aws.start(batchJob, i + 1);
+      const succeeded = order[i] === "SUCCEEDED";
+      if (succeeded) aws.put(`${prefix}/output/complete.json`, aws.completion(batchJob, job.id));
+      aws.end(batchJob, succeeded ? 0 : 1);
+    });
+    await elapse(job.id, 3 * MINUTE);
+    await reconcile();
+    expect(await row(job.id)).toMatchObject({ status: "Completed", batchState: "settled" });
+  });
+
+  it("does not return a job from before the integration", async () => {
+    const input = newInput();
+    const old = { userId: owner.id, projectName: "Old", sourceLanguage: "en", targetLanguage: "es", inputMediaPath: input };
+    const then = new Date(0);
+    await db.insert(dubJobs).values({ ...old, id: "old", createdAt: then, updatedAt: then });
+    const created = (await (await create(input)).json()) as JobDto;
+    const repeated = await create(input);
+    expect(repeated.status).toBe(200);
+    expect(((await repeated.json()) as JobDto).id).toBe(created.id);
+  });
+
   it("retries later when Batch throttles, and fails when it rejects the job", async () => {
     aws.fail("submitjob", { status: 400, code: "TooManyRequestsException" });
     const throttled = await createJob();
@@ -359,6 +387,16 @@ describe("progress and completion", () => {
     await event(batchJob.jobId);
     expect(await getJob(job.id)).toMatchObject({ status: "Failed", outputMediaPath: null });
     expect((await call("GET", `/api/dubs/${job.id}/download`)).status).toBe(409);
+  });
+
+  it("asks S3 for missing progress no more often than for progress", async () => {
+    const job = await createJob();
+    aws.start(aws.onlyJob());
+    await reconcile();
+    await elapse(job.id, MINUTE);
+    const before = aws.count("s3:GET");
+    for (let i = 0; i < 3; i++) await getJob(job.id);
+    expect(aws.count("s3:GET")).toBe(before + 1);
   });
 
   it("never completes a job without complete.json, whatever Batch says", async () => {
@@ -599,16 +637,24 @@ describe("direct uploads", () => {
     expect(filePath).toMatch(new RegExp(`^uploads/${owner.id}/[0-9a-f-]{36}/Long film.mkv$`));
     expect([partSize, partCount]).toEqual([UPLOAD_PART_BYTES, 3]);
 
-    const signed = await call("POST", "/api/dubs/uploads/parts", { filePath, uploadId, fileSize, partNumbers: [1, 3] });
+    const signed = await call("POST", "/api/dubs/uploads/parts", { filePath, uploadId, fileSize, partNumbers: [1, 2, 3] });
     const { parts } = (await signed.json()) as { parts: { partNumber: number; size: number; url: string }[] };
-    expect(parts.map(({ partNumber, size }) => [partNumber, size])).toEqual([[1, UPLOAD_PART_BYTES], [3, 5]]);
-    const url = new URL(parts[1]!.url);
+    expect(parts.map(({ partNumber, size }) => [partNumber, size])).toEqual([
+      [1, UPLOAD_PART_BYTES],
+      [2, UPLOAD_PART_BYTES],
+      [3, 5],
+    ]);
+    const url = new URL(parts[2]!.url);
     expect(url.searchParams.get("partNumber")).toBe("3");
     expect(url.searchParams.get("uploadId")).toBe(uploadId);
     expect(url.searchParams.get("X-Amz-SignedHeaders")).toBe("content-length;host");
     expect(url.searchParams.get("X-Amz-Expires")).toBe("3600");
 
-    const complete = { filePath, uploadId, parts: [{ partNumber: 1, etag: '"abc"' }, { partNumber: 2, etag: '"def"' }] };
+    const missing = { filePath, uploadId, parts: [{ partNumber: 1, etag: '"abc"' }] };
+    expect((await call("POST", "/api/dubs/uploads/complete", missing)).status).toBe(400);
+
+    const uploaded = parts.map(({ partNumber, url }) => ({ partNumber, etag: aws.putPart(url) }));
+    const complete = { filePath, uploadId, parts: uploaded };
     for (let i = 0; i < 2; i++) {
       const res = await call("POST", "/api/dubs/uploads/complete", complete);
       expect(res.status).toBe(200);
@@ -623,6 +669,22 @@ describe("direct uploads", () => {
     expect(aws.uploads.size).toBe(0);
     const parts = [{ partNumber: 1, etag: "abc" }];
     expect((await call("POST", "/api/dubs/uploads/complete", { filePath, uploadId, parts })).status).toBe(400);
+  });
+
+  it("reports problems of the service as such, not as mistakes of the client", async () => {
+    const { filePath, uploadId } = await startUpload();
+    const denied = { status: 403, code: "AccessDenied" };
+    aws.fail("s3:DELETE", denied);
+    expect((await call("POST", "/api/dubs/uploads/abort", { filePath, uploadId })).status).toBe(503);
+    expect(aws.uploads.size).toBe(1);
+
+    const complete = { filePath, uploadId, parts: [{ partNumber: 1, etag: "abc" }] };
+    // S3 can also answer 200, and then report the error
+    const failures = [denied, { status: 200, code: "InternalError" }, { status: 200, code: "InvalidPart" }];
+    aws.fail("s3:POST", ...failures);
+    for (const status of [503, 503, 400]) {
+      expect((await call("POST", "/api/dubs/uploads/complete", complete)).status).toBe(status);
+    }
   });
 
   it("is only for the owner of the upload", async () => {
@@ -675,7 +737,8 @@ describe("download URLs", () => {
     expect((await call("GET", path)).status).toBe(409);
 
     const key = `tasks/${ROLE_ID}:${"a".repeat(32)}/output/dub.mp4`;
-    await db.update(dubJobs).set({ status: "Completed", outputMediaPath: key }).where(eq(dubJobs.id, job.id));
+    const completed = { status: "Completed", outputMediaPath: key, projectName: "My Demo" };
+    await db.update(dubJobs).set(completed).where(eq(dubJobs.id, job.id));
     expect((await call("GET", path)).status).toBe(404); // deleted by the bucket's lifecycle rule
     aws.put(key, "dub");
     expect((await call("GET", path, undefined, other)).status).toBe(404);
@@ -683,11 +746,13 @@ describe("download URLs", () => {
 
     const res = await call("GET", path);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    const url = new URL(((await res.json()) as { url: string }).url);
+    const { url: signed } = (await res.json()) as { url: string };
+    expect(signed).toContain("My%20Demo.mp4");
+    const url = new URL(signed);
     expect(decodeURIComponent(url.pathname)).toBe(`/${key}`);
     expect(url.searchParams.get("X-Amz-Expires")).toBe("900");
     expect(url.searchParams.get("response-content-type")).toBe("video/mp4");
-    expect(url.searchParams.get("response-content-disposition")).toBe('attachment; filename="Demo.mp4"');
+    expect(url.searchParams.get("response-content-disposition")).toBe('attachment; filename="My Demo.mp4"');
   });
 });
 

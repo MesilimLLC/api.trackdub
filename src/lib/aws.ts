@@ -28,6 +28,14 @@ export class AwsError extends Error {
   }
 }
 
+/** Answers to CompleteMultipartUpload that are about the client's parts. Anything else is a problem of this service. */
+export const UPLOAD_ERRORS: ReadonlySet<string> = new Set([
+  "EntityTooSmall",
+  "InvalidPart",
+  "InvalidPartOrder",
+  "NoSuchUpload",
+]);
+
 /** The parts of a Batch job that this Worker uses (`ecsProperties` jobs, as in trackdub-cloud's infra/production). */
 export interface BatchJob {
   jobId: string;
@@ -124,7 +132,8 @@ export class Aws {
       headers: options.headers ?? {},
       aws: { service: "s3", signQuery: true, allHeaders: true },
     });
-    return signed.url;
+    // The signature is for "%20", but URLSearchParams writes a space as "+". A real plus sign is already "%2B".
+    return signed.url.replaceAll("+", "%20");
   }
 
   /**
@@ -190,14 +199,17 @@ export class Aws {
     // S3 can report an error after it has already sent the status 200
     const text = await response.text();
     if (text.includes("<Error>")) {
-      throw new AwsError("CompleteMultipartUpload", 500, xmlValue(text, "Code") ?? "unknown");
+      const code = xmlValue(text, "Code") ?? "unknown";
+      throw new AwsError("CompleteMultipartUpload", UPLOAD_ERRORS.has(code) ? 400 : 500, code);
     }
   }
 
   async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
-    await this.orMissing(
-      this.send("AbortMultipartUpload", "s3", this.objectUrl(key, { uploadId }), { method: "DELETE" }),
-    );
+    try {
+      await this.send("AbortMultipartUpload", "s3", this.objectUrl(key, { uploadId }), { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof AwsError) || err.code !== "NoSuchUpload") throw err; // else it is already gone
+    }
   }
 
   // --- Batch ---

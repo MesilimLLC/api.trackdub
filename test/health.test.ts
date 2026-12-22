@@ -75,14 +75,16 @@ describe("health endpoints", () => {
     });
   });
 
-  it("GET /api/health omits dubs when dub_jobs table is missing", async () => {
+  it.each(["no such table: dub_jobs", "no such column: batch_state"])("GET /api/health omits dubs: %s", async (error) => {
     const broken = {
       ...bindings,
       DB: {
         prepare: (sql: string) => {
-          if (sql.includes("sqlite_master") && sql.includes("dub_jobs")) {
+          if (sql.includes("batch_state") && sql.includes("dub_jobs")) {
             return {
-              first: async () => null,
+              first: async () => {
+                throw new Error(error);
+              },
             };
           }
           if (sql.trim() === "SELECT 1") {
@@ -107,8 +109,8 @@ describe("health endpoints", () => {
       ...DUB_SETTINGS,
       DB: {
         prepare: (sql: string) => {
-          if (sql.includes("sqlite_master") && sql.includes("dub_jobs")) {
-            return { first: async () => null };
+          if (sql.includes("dub_jobs")) {
+            return { first: () => Promise.reject(new Error("no such table: dub_jobs")) };
           }
           if (sql.trim() === "SELECT 1") {
             return { first: async () => ({ "1": 1 }) };

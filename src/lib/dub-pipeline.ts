@@ -197,7 +197,11 @@ export class DubPipeline {
       else await this.stop(job);
       return true;
     }
+    await this.applyStatus(job, batchJob);
+    return true;
+  }
 
+  private async applyStatus(job: DubJob, batchJob: BatchJob): Promise<void> {
     const taskId = latestTaskId(batchJob);
     switch (batchJob.status) {
       case "SUCCEEDED":
@@ -221,7 +225,6 @@ export class DubPipeline {
           await this.updateActive(job.id, { status: "Queued", progressPercent: 0, currentStage: null });
         }
     }
-    return true;
   }
 
   private async failFrom(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
@@ -294,27 +297,21 @@ export class DubPipeline {
     if (job.status !== "Running" || !job.batchTaskId) return job;
     if (Date.now() - job.updatedAt.getTime() < PROGRESS_MAX_AGE_MS) return job;
     try {
-      const progress = await this.readProgress(job.id, job.batchTaskId);
-      if (!progress) return job;
-      const done = new Set(progress.completedStages);
-      const current = progress.stage && !done.has(progress.stage) ? (progress.percentComplete ?? 0) / 100 : 0;
-      // 100 % is only for a dub that has been verified and uploaded
-      const percent = Math.min(99, Math.floor(((done.size + current) / PIPELINE_STAGES) * 100));
+      const progress = await this.readProgress(job.id, job.batchTaskId).catch((err) => {
+        logFailure("reading the progress failed", job.id, err);
+        return null;
+      });
       const [updated] = await this.db
         .update(dubJobs)
-        .set({
-          progressPercent: percent,
-          currentStage: progress.stage ?? null,
-          releaseId: progress.release?.releaseId ?? job.releaseId,
-          updatedAt: new Date(),
-        })
+        // Also without progress: `updatedAt` limits how often S3 is asked
+        .set({ ...(progress && progressValues(job, progress)), updatedAt: new Date() })
         .where(
           and(eq(dubJobs.id, job.id), eq(dubJobs.status, "Running"), eq(dubJobs.batchTaskId, job.batchTaskId)),
         )
         .returning();
       return updated ?? (await this.load(job.id)) ?? job;
     } catch (err) {
-      logFailure("reading the progress failed", job.id, err);
+      logFailure("recording the progress failed", job.id, err);
       return job;
     }
   }
@@ -363,7 +360,9 @@ export class DubPipeline {
     if (age(job.batchStateAt) < LOOKUP_AFTER_MS) return;
     const found = await this.aws.findJobs(JOB_NAME_PREFIX + job.id);
     if (found.length > 0) {
-      for (const batchJob of await this.aws.describeJobs(found)) await this.apply(batchJob);
+      // If it was submitted twice, the first one applied is kept: a dub rather than a failure
+      const batchJobs = await this.aws.describeJobs(found);
+      for (const batchJob of batchJobs.sort((a, b) => preference(a) - preference(b))) await this.apply(batchJob);
     } else if (age(job.batchStateAt) > RESUBMIT_AFTER_MS) {
       if (job.status !== "Queued") await this.moveBatchState(job.id, "submitting", "settled", unchanged(job));
       else if (age(job.createdAt) > GIVE_UP_AFTER_MS) await this.giveUp(job);
@@ -425,6 +424,22 @@ export const settleIfNotSubmitted = sql`case when ${dubJobs.batchState} = 'submi
 /** Runs of the schedule can overlap: true if no other one has submitted the job since it was read. */
 function unchanged(job: DubJob): SQL {
   return and(eq(dubJobs.batchState, job.batchState!), eq(dubJobs.batchStateAt, job.batchStateAt!))!;
+}
+
+function preference(batchJob: BatchJob): number {
+  if (batchJob.status === "SUCCEEDED") return 0;
+  return batchJob.status === "FAILED" ? 2 : 1;
+}
+
+function progressValues(job: DubJob, progress: z.infer<typeof progressSchema>): Partial<DubJob> {
+  const done = new Set(progress.completedStages);
+  const current = progress.stage && !done.has(progress.stage) ? (progress.percentComplete ?? 0) / 100 : 0;
+  return {
+    // 100 % is only for a dub that has been verified and uploaded
+    progressPercent: Math.min(99, Math.floor(((done.size + current) / PIPELINE_STAGES) * 100)),
+    currentStage: progress.stage ?? null,
+    releaseId: progress.release?.releaseId ?? job.releaseId,
+  };
 }
 
 function age(since: Date | null): number {

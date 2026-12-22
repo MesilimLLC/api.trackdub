@@ -37,7 +37,7 @@ type Failure = "network" | "lost" | { status: number; code: string };
 /** S3 and Batch in memory, behind the global `fetch`. */
 export class FakeAws {
   readonly objects = new Map<string, { body: Uint8Array; type: string }>();
-  readonly uploads = new Map<string, { key: string }>();
+  readonly uploads = new Map<string, { key: string; parts: Map<number, string> }>();
   readonly jobs = new Map<string, SubmittedJob>();
   readonly calls: string[] = [];
   private readonly failures = new Map<string, Failure[]>();
@@ -51,6 +51,19 @@ export class FakeAws {
 
   put(key: string, body: Uint8Array | string, type = "application/octet-stream"): void {
     this.objects.set(key, { body: typeof body === "string" ? new TextEncoder().encode(body) : body, type });
+  }
+
+  /** What a browser does with the pre-signed URL of a part. Returns the ETag. */
+  putPart(url: string): string {
+    const { pathname, searchParams } = new URL(url);
+    const upload = this.uploads.get(searchParams.get("uploadId") ?? "");
+    if (!searchParams.has("X-Amz-Signature") || upload?.key !== decodeURIComponent(pathname.slice(1))) {
+      throw new Error("not the URL of a part");
+    }
+    const partNumber = Number(searchParams.get("partNumber"));
+    const etag = `"etag-${partNumber}"`;
+    upload.parts.set(partNumber, etag);
+    return etag;
   }
 
   /** The next requests for this operation fail like this, one after the other. */
@@ -170,15 +183,23 @@ export class FakeAws {
     const uploadId = url.searchParams.get("uploadId");
     if (request.method === "POST" && url.searchParams.has("uploads")) {
       const id = crypto.randomUUID();
-      this.uploads.set(id, { key });
+      this.uploads.set(id, { key, parts: new Map() });
       return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
     }
     if (uploadId !== null) {
       if (this.uploads.get(uploadId)?.key !== key) {
         return new Response("<Error><Code>NoSuchUpload</Code></Error>", { status: 404 });
       }
+      if (request.method === "POST") {
+        const xml = await request.text();
+        const listed = [...xml.matchAll(/<PartNumber>(\d+)<\/PartNumber><ETag>([^<]+)<\/ETag>/g)];
+        const { parts } = this.uploads.get(uploadId)!;
+        if (listed.length === 0 || listed.some(([, number, etag]) => parts.get(Number(number)) !== etag)) {
+          return new Response("<Error><Code>InvalidPart</Code></Error>", { status: 400 });
+        }
+        this.put(key, xml);
+      }
       this.uploads.delete(uploadId);
-      if (request.method === "POST") this.put(key, await request.text());
       return new Response("<CompleteMultipartUploadResult/>");
     }
     if (request.method === "PUT") {

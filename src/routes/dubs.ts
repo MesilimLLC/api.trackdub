@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { createDb } from "@/db/client";
 import { dubJobs } from "@/db/schema";
@@ -7,7 +7,7 @@ import { requireAuth } from "@/middleware/auth";
 import { validate } from "@/middleware/validate";
 import { ApiError } from "@/lib/errors";
 import { isDubProcessorReady } from "@/lib/capabilities";
-import { AwsError } from "@/lib/aws";
+import { AwsError, UPLOAD_ERRORS } from "@/lib/aws";
 import { DubPipeline, settleIfNotSubmitted } from "@/lib/dub-pipeline";
 import {
   CANCELLABLE_DUB_STATUSES,
@@ -253,7 +253,7 @@ dubs.post("/uploads/complete", validate("json", completeUploadSchema), async (c)
   try {
     await aws.completeMultipartUpload(filePath, uploadId, parts);
   } catch (err) {
-    if (!(err instanceof AwsError) || err.uncertain || err.throttled) throw err;
+    if (!(err instanceof AwsError) || err.uncertain || !UPLOAD_ERRORS.has(err.code)) throw err;
     // The upload no longer exists if an earlier request completed it
     if (err.code !== "NoSuchUpload" || (await aws.objectSize(filePath)) === null) {
       throw ApiError.badRequest(`The upload could not be completed (${err.code})`);
@@ -369,6 +369,7 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
           eq(dubJobs.sourceLanguage, body.sourceLanguage),
           eq(dubJobs.targetLanguage, body.targetLanguage),
           inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
+          isNotNull(dubJobs.batchState), // as in the unique index: jobs from before the integration never run
         ),
       )
       .limit(1);
