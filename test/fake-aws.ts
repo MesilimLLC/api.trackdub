@@ -175,7 +175,7 @@ export class FakeAws {
         });
       case "terminatejob":
         this.jobs.get(body.jobId)!.terminated = body.reason;
-        return Response.json({});
+        return new Response(); // as documented
       default:
         throw new Error(`unexpected operation ${operation}`);
     }

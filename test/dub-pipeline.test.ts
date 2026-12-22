@@ -302,6 +302,21 @@ describe("submission", () => {
     expect(await row(job.id)).toMatchObject({ status: "Completed", batchJobId: other.jobId });
   });
 
+  it.each(["valid", "invalid"])("ignores the %s result of a Batch job that was replaced meanwhile", async (result) => {
+    const job = await createJob();
+    const batchJob = aws.onlyJob();
+    const prefix = aws.start(batchJob);
+    await event(batchJob.jobId);
+    aws.put(`${prefix}/output/complete.json`, result === "valid" ? aws.completion(batchJob, job.id) : "{}");
+    aws.end(batchJob, 0);
+    const other = crypto.randomUUID();
+    aws.before("s3:GET", async () => {
+      await db.update(dubJobs).set({ batchJobId: other }).where(eq(dubJobs.id, job.id));
+    });
+    await event(batchJob.jobId);
+    expect(await row(job.id)).toMatchObject({ status: "Running", batchJobId: other, outputMediaPath: null });
+  });
+
   it("goes on with a running duplicate if its event arrives before the failure of the recorded one", async () => {
     const job = await createJob();
     const recorded = aws.onlyJob();
@@ -772,6 +787,29 @@ describe("cancellation", () => {
     await reconcile();
     expect(aws.onlyJob().terminated).toMatch(/^Cancelled by user/);
     expect(await row(job.id)).toMatchObject({ status: "Cancelled", batchState: "settled" });
+  });
+
+  it("tries again when the second Batch job of a cancelled job could not be stopped", async () => {
+    aws.fail("submitjob", "lost");
+    const job = await createJob();
+    const first = aws.onlyJob();
+    aws.start(first);
+    const second = { ...first, jobId: crypto.randomUUID() };
+    aws.jobs.set(second.jobId, second);
+    await call("DELETE", `/api/dubs/${job.id}`);
+    await elapse(job.id, 3 * MINUTE);
+    // Whatever the order: only one of them can be stopped now
+    aws.before("terminatejob", async () => {
+      aws.before("terminatejob", async () => aws.fail("terminatejob", "network", "network", "network"));
+    });
+    await reconcile();
+    expect([first, second].filter((batchJob) => batchJob.terminated)).toHaveLength(1);
+    for (const batchJob of [first, second]) if (batchJob.terminated) aws.end(batchJob, 143);
+    aws.fail("terminatejob");
+    await reconcile();
+    expect(first.terminated).toMatch(/^Cancelled by user/);
+    expect(second.terminated).toMatch(/^Cancelled by user/);
+    expect((await row(job.id)).batchState).toBe("settled");
   });
 
   it("keeps looking for an earlier submission if it was cancelled during the next one", async () => {

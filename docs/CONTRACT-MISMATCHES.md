@@ -45,8 +45,8 @@ The response also exposes `capabilities.jobIntake`, `capabilities.upload`,
 `capabilities.jobProcessing`, and `capabilities.outputDownload`. Management
 readiness only means D1 contains the job schema. Upload and job creation are
 accepted only when `DUB_PROCESSOR_ENABLED=true`; this flag must remain unset
-until the AWS Batch environment is deployed and verified with real jobs. Downloads need only the AWS settings, so
-they continue while the intake is switched off. `availablePipelines` separates
+until the AWS Batch environment is deployed and verified with real jobs. Downloads don't need this flag, so
+they continue while the intake is switched off, but they need all the other settings of cloud dubbing (see the README). `availablePipelines` separates
 `dub-management` from `dub-processing` for the same reason.
 
 ## 5. `/api/languages` shape + coverage
@@ -85,8 +85,8 @@ they continue while the intake is switched off. `availablePipelines` separates
 These exist in the portal contract but are deliberately out of scope for the
 foundation PR: `/api/billing/*`, `/api/webhooks*`, `/api/keys*`.
 
-`/api/dubs*` is implemented (see `ARCHITECTURE.md`, "Cloud dubbing"), and
-disabled until its AWS environment is verified. Billing and webhook/key surfaces
+`/api/dubs*` is implemented (see `ARCHITECTURE.md`, "Cloud dubbing"). Uploads and
+new jobs are disabled until its AWS environment is verified. Billing and webhook/key surfaces
 still 404 until their PRs land.
 
 What the portal doesn't use yet:

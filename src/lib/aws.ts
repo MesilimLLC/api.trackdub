@@ -233,13 +233,17 @@ export class Aws {
 
   // --- Batch ---
 
-  private async batch<T>(operation: string, body: unknown): Promise<T> {
+  private batchRequest(operation: string, body: unknown): Promise<Response> {
     const url = new URL(`https://batch.${this.config.region}.amazonaws.com/v1/${operation.toLowerCase()}`);
-    const response = await this.send(operation, "batch", url, {
+    return this.send(operation, "batch", url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+  }
+
+  private async batch<T>(operation: string, body: unknown): Promise<T> {
+    const response = await this.batchRequest(operation, body);
     try {
       return (await response.json()) as T;
     } catch {
@@ -286,6 +290,6 @@ export class Aws {
   }
 
   async terminateJob(jobId: string, reason: string): Promise<void> {
-    await this.batch("TerminateJob", { jobId, reason });
+    await this.batchRequest("TerminateJob", { jobId, reason }); // the answer has no content
   }
 }

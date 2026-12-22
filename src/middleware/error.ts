@@ -32,7 +32,7 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
   }
 
   if (err instanceof AwsError) {
-    logger.error("AWS request failed", { requestId, message: err.message });
+    logger.error("AWS request failed", { requestId, message: err.message, stack: err.stack });
     const unavailable = ApiError.serviceUnavailable("Media storage is temporarily unavailable. Please try again.");
     return c.json(toErrorBody(unavailable, requestId), unavailable.status);
   }

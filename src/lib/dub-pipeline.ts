@@ -160,11 +160,17 @@ export class DubPipeline {
 
   // --- Cancellation ---
 
-  /** Stops the Batch job of a cancelled job. If that fails now, the schedule tries again. */
-  async stop(job: DubJob): Promise<void> {
+  /**
+   * Stops the Batch job of a cancelled job, and a second one if it was submitted twice.
+   * If that fails now, the schedule tries again.
+   */
+  async stop(job: DubJob, ended = false): Promise<void> {
     if (job.batchState !== "submitted" || !job.batchJobId) return;
     try {
-      await this.aws.terminateJob(job.batchJobId, CANCEL_REASON);
+      if (!ended) await this.aws.terminateJob(job.batchJobId, CANCEL_REASON);
+      for (const other of await this.findOthers(JOB_NAME_PREFIX + job.id, job.batchJobId)) {
+        if (!hasEnded(other)) await this.aws.terminateJob(other.jobId, CANCEL_REASON);
+      }
       await this.moveBatchState(job.id, "submitted", "settled");
     } catch (err) {
       logFailure("job termination failed", job.id, err);
@@ -197,7 +203,7 @@ export class DubPipeline {
     if (!batchJob.jobName.startsWith(JOB_NAME_PREFIX)) return false;
     let job = await this.load(batchJob.jobName.slice(JOB_NAME_PREFIX.length));
     if (!job?.batchState) return false;
-    const finished = batchJob.status === "SUCCEEDED" || batchJob.status === "FAILED";
+    const finished = hasEnded(batchJob);
 
     if (job.batchJobId !== batchJob.jobId) {
       // Not checked for a recorded job: it stays this environment's when new jobs go to another queue
@@ -214,8 +220,7 @@ export class DubPipeline {
     }
     if (job.batchState === "settled") return true;
     if (!ACTIVE.includes(job.status as (typeof ACTIVE)[number])) {
-      if (finished) await this.moveBatchState(job.id, "submitted", "settled");
-      else await this.stop(job);
+      await this.stop(job, finished);
       return true;
     }
     await this.applyStatus(job, batchJob);
@@ -230,8 +235,8 @@ export class DubPipeline {
         await this.complete(job, batchJob, taskId);
         break;
       case "FAILED": {
-        const other = await this.findOther(batchJob);
-        if (other) {
+        const [other] = await this.findOthers(batchJob.jobName, batchJob.jobId);
+        if (other && other.status !== "FAILED") {
           await this.updateActive(job.id, { batchJobId: other.jobId }, recorded);
           await this.applyStatus({ ...job, batchJobId: other.jobId }, other);
         } else await this.failFrom(job, batchJob, taskId);
@@ -253,12 +258,11 @@ export class DubPipeline {
     }
   }
 
-  /** If a job was submitted twice, the Batch job that isn't recorded can still give a dub, or already has. */
-  private async findOther(failed: BatchJob): Promise<BatchJob | undefined> {
-    const others = (await this.aws.findJobs(failed.jobName)).filter((jobId) => jobId !== failed.jobId);
-    if (others.length === 0) return undefined;
-    const [best] = (await this.aws.describeJobs(others)).sort((a, b) => preference(a) - preference(b));
-    return best?.status === "FAILED" ? undefined : best;
+  /** If a job was submitted twice: the Batch jobs that aren't recorded. One can still give a dub, or already has. */
+  private async findOthers(jobName: string, recordedId: string): Promise<BatchJob[]> {
+    const others = (await this.aws.findJobs(jobName)).filter((jobId) => jobId !== recordedId);
+    if (others.length === 0) return [];
+    return (await this.aws.describeJobs(others)).sort((a, b) => preference(a) - preference(b));
   }
 
   private async failFrom(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
@@ -280,6 +284,7 @@ export class DubPipeline {
   }
 
   private async complete(job: DubJob, batchJob: BatchJob, taskId: string | null): Promise<void> {
+    const recorded = eq(dubJobs.batchJobId, batchJob.jobId); // another one can take over meanwhile
     const prefix = taskId && `${this.taskPrefix(taskId)}/output`;
     const raw = prefix ? await this.aws.getJson(`${prefix}/complete.json`) : null;
     const completion = completionSchema.safeParse(raw).data;
@@ -293,25 +298,29 @@ export class DubPipeline {
       });
       // Missing can also mean that this Worker lacks a permission, so leave some time to correct that
       if (raw === null && Date.now() - (batchJob.stoppedAt ?? 0) < GIVE_UP_AFTER_MS) return;
-      return this.fail(job, "Dubbing failed. Please try again.", { batchTaskId: taskId });
+      return this.fail(job, "Dubbing failed. Please try again.", { batchTaskId: taskId }, recorded);
     }
 
     const subtitles = completion.artifacts.find((artifact) => artifact.kind === "subtitle");
     const { container, video: videoSeconds, audio } = completion.output;
     const now = new Date();
-    await this.updateActive(job.id, {
-      status: "Completed",
-      progressPercent: 100,
-      currentStage: null,
-      outputMediaPath: `${prefix}/${video[0]!.path}`,
-      subtitlesPath: subtitles ? `${prefix}/${subtitles.path}` : null,
-      durationSeconds: Math.round(container ?? videoSeconds ?? audio ?? 0) || null,
-      batchTaskId: taskId,
-      releaseId: completion.release?.releaseId ?? null,
-      batchState: "settled",
-      batchStateAt: now,
-      completedAt: now,
-    });
+    await this.updateActive(
+      job.id,
+      {
+        status: "Completed",
+        progressPercent: 100,
+        currentStage: null,
+        outputMediaPath: `${prefix}/${video[0]!.path}`,
+        subtitlesPath: subtitles ? `${prefix}/${subtitles.path}` : null,
+        durationSeconds: Math.round(container ?? videoSeconds ?? audio ?? 0) || null,
+        batchTaskId: taskId,
+        releaseId: completion.release?.releaseId ?? null,
+        batchState: "settled",
+        batchStateAt: now,
+        completedAt: now,
+      },
+      recorded,
+    );
   }
 
   private async fail(job: DubJob, errorMessage: string, values: Partial<DubJob> = {}, condition?: SQL): Promise<void> {
@@ -464,6 +473,10 @@ function unchanged(job: DubJob): SQL {
   return and(eq(dubJobs.batchState, job.batchState!), eq(dubJobs.batchStateAt, job.batchStateAt!))!;
 }
 
+function hasEnded(batchJob: BatchJob): boolean {
+  return batchJob.status === "SUCCEEDED" || batchJob.status === "FAILED";
+}
+
 function preference(batchJob: BatchJob): number {
   if (batchJob.status === "SUCCEEDED") return 0;
   return batchJob.status === "FAILED" ? 2 : 1;
@@ -486,7 +499,7 @@ function age(since: Date | null): number {
 
 function latestTaskId(batchJob: BatchJob): string | null {
   // While an attempt runs, its task is in ecsProperties, and `attempts` has only the finished ones
-  const finished = batchJob.status === "SUCCEEDED" || batchJob.status === "FAILED";
+  const finished = hasEnded(batchJob);
   const current = batchJob.ecsProperties?.taskProperties?.[0]?.taskArn;
   const last = batchJob.attempts?.at(-1)?.taskProperties?.[0]?.taskArn;
   const arn = finished ? (last ?? current) : current;
