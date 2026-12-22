@@ -148,7 +148,7 @@ Batch can't detect a repeated submission, so the attempt is recorded first (`bat
 | `submitting` | Sent, outcome not recorded. | After 2 minutes, the cron looks for the job by its name (`dub-<id>`). It is sent again only if Batch hasn't known it for 10 minutes. |
 | `submitted` | `batch_job_id` is known. | Followed until it ends. |
 | `settled` | Nothing left to do. | |
-| null | From before the integration. | Ignored. |
+| null | From before the integration, never run. | None: migration 0002 marks the unfinished ones as failed. |
 
 A unique index allows one active job per user, upload and language pair. Creating it
 again returns the active one. If a second Batch job appears for the same row anyway,

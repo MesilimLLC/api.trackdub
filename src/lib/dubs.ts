@@ -125,6 +125,7 @@ export function hasUnsafePathSegments(path: string): boolean {
 export function isOwnedUploadPath(userId: string, objectKey: string): boolean {
   if (!userId || !objectKey) return false;
   if (objectKey.includes("\0") || objectKey.includes("\\")) return false;
+  if (/\p{Surrogate}/u.test(objectKey)) return false; // half a character: can't be encoded in a URL
   // Our minted keys never use percent-encoding; encoded forms are hostile.
   if (objectKey.includes("%") || objectKey.includes("+")) return false;
   if (objectKey.startsWith("/") || hasUnsafePathSegments(objectKey)) return false;

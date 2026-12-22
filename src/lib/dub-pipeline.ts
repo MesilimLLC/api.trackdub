@@ -178,14 +178,14 @@ export class DubPipeline {
 
   /** Applies the current state of a Batch job. */
   private async apply(batchJob: BatchJob): Promise<boolean> {
-    if (!batchJob.jobQueue.endsWith(`/${this.config.jobQueue}`) || !batchJob.jobName.startsWith(JOB_NAME_PREFIX)) {
-      return false;
-    }
+    if (!batchJob.jobName.startsWith(JOB_NAME_PREFIX)) return false;
     let job = await this.load(batchJob.jobName.slice(JOB_NAME_PREFIX.length));
     if (!job?.batchState) return false;
     const finished = batchJob.status === "SUCCEEDED" || batchJob.status === "FAILED";
 
     if (job.batchJobId !== batchJob.jobId) {
+      // Not checked for a recorded job: it stays this environment's when new jobs go to another queue
+      if (!batchJob.jobQueue.endsWith(`/${this.config.jobQueue}`)) return false;
       // Batch reported the job before its ID was recorded, or a submission was repeated
       if (finished && job.batchJobId) return true;
       job = await this.adopt(job.id, batchJob.jobId);

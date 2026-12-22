@@ -12,6 +12,8 @@ import { UPLOAD_PART_BYTES } from "@/lib/dubs";
 import type { Bindings } from "@/types/env";
 import { DUB_SETTINGS, FakeAws, ROLE_ID } from "./fake-aws";
 
+declare const __TEST_MIGRATIONS__: { queries: string[] }[];
+
 const bindings: Bindings = { ...(env as unknown as Bindings), ...DUB_SETTINGS };
 const db = createDb(bindings.DB);
 const MINUTE = 60_000;
@@ -328,6 +330,7 @@ describe("progress and completion", () => {
       completedStages: ["separation", "vad", "asr", "translation"],
       release: { releaseId: "1.2.3" },
     });
+    await elapse(job.id, -MINUTE); // however slow this test is
     expect((await getJob(job.id)).currentStage).toBeNull(); // read a moment ago
     await elapse(job.id, 6_000);
     expect(await getJob(job.id)).toMatchObject({ status: "Running", progressPercent: 50, currentStage: "tts" });
@@ -499,6 +502,7 @@ describe("events", () => {
     expect(await (await event(crypto.randomUUID())).json()).toEqual({ known: false });
     const job = await createJob();
     const batchJob = aws.onlyJob();
+    await db.update(dubJobs).set({ batchJobId: null, batchState: "submitting" }).where(eq(dubJobs.id, job.id));
     batchJob.jobQueue = "arn:aws:batch:us-east-1:123456789012:job-queue/poc";
     aws.start(batchJob);
     expect(await (await event(batchJob.jobId)).json()).toEqual({ known: false });
@@ -522,6 +526,26 @@ describe("events", () => {
 });
 
 describe("schedule", () => {
+  it("follows its jobs to the end after new ones go to another queue", async () => {
+    const job = await createJob();
+    aws.onlyJob().jobQueue = "arn:aws:batch:us-east-1:123456789012:job-queue/previous";
+    aws.start(aws.onlyJob());
+    await reconcile();
+    expect((await getJob(job.id)).status).toBe("Running");
+  });
+
+  it("is not needed for jobs from before the integration: the migration has ended them", async () => {
+    const statement = __TEST_MIGRATIONS__.flatMap((migration) => migration.queries).find((sql) => /^UPDATE/m.test(sql))!;
+    const [old, cancelled, current] = [await createJob(), await createJob(), await createJob()];
+    await db.update(dubJobs).set({ batchState: null }).where(eq(dubJobs.id, old.id));
+    await db.update(dubJobs).set({ batchState: null, status: "Cancelled" }).where(eq(dubJobs.id, cancelled.id));
+    await bindings.DB.prepare(statement).run();
+    expect(await getJob(old.id)).toMatchObject({ status: "Failed", errorMessage: expect.stringMatching(/upload/) });
+    expect((await row(old.id)).completedAt!.getTime()).toBeGreaterThan(Date.now() - MINUTE);
+    expect((await getJob(cancelled.id)).status).toBe("Cancelled");
+    expect((await getJob(current.id)).status).toBe("Queued");
+  });
+
   it("catches up on missed events", async () => {
     const [done, running] = [await createJob(), await createJob()];
     const find = (id: string) => [...aws.jobs.values()].find((job) => job.jobName === `dub-${id}`)!;

@@ -28,6 +28,11 @@ describe("isOwnedUploadPath", () => {
     expect(isOwnedUploadPath(userId, `uploads/${userId}/upload-1/take..01.wav`)).toBe(true);
   });
 
+  it("rejects malformed Unicode, but not characters outside the BMP", () => {
+    expect(isOwnedUploadPath(userId, `uploads/${userId}/upload-1/\ud800.wav`)).toBe(false);
+    expect(isOwnedUploadPath(userId, `uploads/${userId}/upload-1/\u{1f600}.wav`)).toBe(true);
+  });
+
   it("rejects another user's prefix", () => {
     expect(isOwnedUploadPath(userId, "uploads/other/upload-1/clip.wav")).toBe(false);
   });

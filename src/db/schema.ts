@@ -90,7 +90,7 @@ export const dubJobs = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
-    /** Where the job is on its way through Batch. Null: created before the integration, never submitted. */
+    /** Where the job is on its way through Batch. Null: from before the integration, never submitted. */
     batchState: text("batch_state").$type<BatchState>(),
     batchStateAt: integer("batch_state_at", { mode: "timestamp_ms" }),
     batchJobId: text("batch_job_id"),
