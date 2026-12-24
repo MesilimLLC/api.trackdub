@@ -30,10 +30,10 @@
     "test:all": "bun run test && bun run test:activation"
   },
   "dependencies": {
-    "@cloudflare/workerd-linux-64": "^1.20260731.1",
+    "@cloudflare/workerd-linux-64": "^1.20261217.1",
     "aws4fetch": "1.0.20",
-    "better-auth": "1.6.25",
-    "drizzle-orm": "^0.45.2",
+    "better-auth": "1.7.31",
+    "drizzle-orm": "^0.45.4",
     "hono": "^4.13.8",
     "jose": "^6.3.0",
     "present": "^1.0.0",
@@ -41,13 +41,13 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.11.3",
-    "@cloudflare/workers-types": "5.20260922.1",
-    "cf": "^1.1.0",
+    "@cloudflare/vitest-plugin": "^1.13.1",
+    "@cloudflare/workers-types": "5.20261217.1",
+    "cf": "^1.2.0",
     "drizzle-kit": "^0.31.10",
-    "typescript": "^7.0.0",
+    "typescript": "^7.1.2",
     "vitest": "^4.1.11",
-    "wrangler": "^4.173.1"
+    "wrangler": "^4.176.1"
   },
   "allowScripts": {
     "esbuild": true,
