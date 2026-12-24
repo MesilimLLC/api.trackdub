@@ -29,7 +29,7 @@ jobs:
       pull-requests: write
       id-token: write
       actions: read
-    uses: tonythethompson/opencode-review-threads/.github/workflows/opencode-bot.yml@c1c9bc9bdae03bc36259caf78a1eb8a4209706cc  # v1.4.1
+    uses: tonythethompson/opencode-review-threads/.github/workflows/opencode-bot.yml@b954ff354e516c9b69d9925f939e7283c868e508  # v1.7.0
     with:
       prompt: ${{ inputs.prompt || github.event.comment.body }}
       setup-commands: |
