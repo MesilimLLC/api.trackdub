@@ -19,7 +19,7 @@ export const batchEvents = new Hono<AppEnv>();
 
 const eventSchema = z.object({
   eventId: z.string().max(128),
-  batchJobId: z.string().uuid(),
+  batchJobId: z.guid(),
 });
 
 batchEvents.use("*", async (c, next) => {

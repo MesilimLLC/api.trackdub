@@ -12,25 +12,25 @@ import type { ActivationBindings } from "@/activation/types";
 
 const secretsSchema = z.object({
   SIGNING_KEY: z
-    .string({ required_error: "SIGNING_KEY is required" })
+    .string({ error: "SIGNING_KEY is required" })
     .includes("BEGIN PRIVATE KEY", {
       message: "SIGNING_KEY must be a PKCS#8 PEM private key",
     }),
   ADMIN_API_TOKEN: z
-    .string({ required_error: "ADMIN_API_TOKEN is required" })
+    .string({ error: "ADMIN_API_TOKEN is required" })
     .min(16, "ADMIN_API_TOKEN must be at least 16 characters"),
 });
 
 const publicSchema = z.object({
   APP_ENV: z.enum(["development", "staging", "production"]).default("production"),
   ACTIVATION_ISSUER: z
-    .string({ required_error: "ACTIVATION_ISSUER is required" })
+    .string({ error: "ACTIVATION_ISSUER is required" })
     .url("ACTIVATION_ISSUER must be a valid URL"),
   ACTIVATION_AUDIENCE: z
-    .string({ required_error: "ACTIVATION_AUDIENCE is required" })
+    .string({ error: "ACTIVATION_AUDIENCE is required" })
     .min(1, "ACTIVATION_AUDIENCE must not be empty"),
   SIGNING_KEY_ID: z
-    .string({ required_error: "SIGNING_KEY_ID is required" })
+    .string({ error: "SIGNING_KEY_ID is required" })
     .min(1, "SIGNING_KEY_ID must not be empty"),
 });
 

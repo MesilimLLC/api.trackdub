@@ -16,17 +16,17 @@ import type { Bindings } from "@/types/env";
 
 const secretsSchema = z.object({
   BETTER_AUTH_SECRET: z
-    .string({ required_error: "BETTER_AUTH_SECRET is required" })
+    .string({ error: "BETTER_AUTH_SECRET is required" })
     .min(16, "BETTER_AUTH_SECRET must be at least 16 characters"),
   ADMIN_API_TOKEN: z
-    .string({ required_error: "ADMIN_API_TOKEN is required" })
+    .string({ error: "ADMIN_API_TOKEN is required" })
     .min(16, "ADMIN_API_TOKEN must be at least 16 characters"),
 });
 
 const publicSchema = z.object({
   APP_ENV: z.enum(["development", "staging", "production"]).default("production"),
   PORTAL_ORIGIN: z
-    .string({ required_error: "PORTAL_ORIGIN is required" })
+    .string({ error: "PORTAL_ORIGIN is required" })
     .url("PORTAL_ORIGIN must be a valid URL"),
 });
 
