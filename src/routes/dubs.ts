@@ -165,6 +165,52 @@ async function releaseIdempotencyKey(db: ReturnType<typeof createDb>, idemId: st
   await db.delete(idempotency).where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, jobId)));
 }
 
+/** Inserts the job, or returns the identical active job that a concurrent request inserted first. */
+async function insertJob(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  body: z.infer<typeof createJobSchema>,
+  { id, idemId, now }: { id: string; idemId: string | null; now: Date },
+) {
+  let inserted: { id: string }[];
+  try {
+    inserted = await db
+      .insert(dubJobs)
+      .values({
+        id,
+        userId,
+        projectName: body.projectName,
+        sourceLanguage: body.sourceLanguage,
+        targetLanguage: body.targetLanguage,
+        status: "Queued",
+        inputMediaPath: body.inputMediaPath,
+        progressPercent: 0,
+        batchState: "submit",
+        batchStateAt: now,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing()
+      .returning({ id: dubJobs.id });
+  } catch (err) {
+    // Never leave a claim pointing at a job that does not exist.
+    if (idemId) await releaseIdempotencyKey(db, idemId, id);
+    throw err;
+  }
+  if (inserted.length > 0) return undefined;
+
+  const active = await findActiveJob(db, userId, body);
+  if (idemId) {
+    if (active) {
+      await db.update(idempotency).set({ jobId: active.id, updatedAt: now }).where(eq(idempotency.id, idemId));
+    } else {
+      await releaseIdempotencyKey(db, idemId, id);
+    }
+  }
+  if (!active) throw ApiError.conflict("The same job has just ended. Please try again.");
+  return active;
+}
+
 /** Throws when the configured quotas or billing refuse a new job. No config row means no limits. */
 async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string, now: Date) {
   const [cfgRow] = await db
@@ -485,44 +531,8 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     if (existing) return c.json(toDubJobDto(existing), 200);
   }
 
-  let inserted: { id: string }[];
-  try {
-    inserted = await db
-      .insert(dubJobs)
-      .values({
-        id,
-        userId: user.id,
-        projectName: body.projectName,
-        sourceLanguage: body.sourceLanguage,
-        targetLanguage: body.targetLanguage,
-        status: "Queued",
-        inputMediaPath: body.inputMediaPath,
-        progressPercent: 0,
-        batchState: "submit",
-        batchStateAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing()
-      .returning({ id: dubJobs.id });
-  } catch (err) {
-    // Never leave a claim pointing at a job that does not exist.
-    if (idemId) await releaseIdempotencyKey(db, idemId, id);
-    throw err;
-  }
-
-  if (inserted.length === 0) {
-    const active = await findActiveJob(db, user.id, body);
-    if (idemId) {
-      if (active) {
-        await db.update(idempotency).set({ jobId: active.id, updatedAt: now }).where(eq(idempotency.id, idemId));
-      } else {
-        await releaseIdempotencyKey(db, idemId, id);
-      }
-    }
-    if (!active) throw ApiError.conflict("The same job has just ended. Please try again.");
-    return c.json(toDubJobDto(active), 200);
-  }
+  const active = await insertJob(db, user.id, body, { id, idemId, now });
+  if (active) return c.json(toDubJobDto(active), 200);
 
   await pipeline.submit(id);
   const row = await loadOwnedJob(db, user.id, id);
