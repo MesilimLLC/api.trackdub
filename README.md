@@ -45,7 +45,7 @@ docs/               ARCHITECTURE.md, CONTRACT-MISMATCHES.md
 | `PORTAL_ORIGIN`       | public  | `cloudflare.config.ts` (`portalWorker.env`)          | Exact portal origin, e.g. `https://portal.trackdub.com`. Drives CORS + trustedOrigins. |
 | `BETTER_AUTH_SECRET`  | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. `openssl rand -base64 32`. Signs sessions. |
 | `ADMIN_API_TOKEN`     | secret  | `.dev.vars` (local) / `cf workers secrets update`    | ≥16 chars. Guards the invite endpoint. |
-| `STRIPE_SECRET_KEY` | secret (optional) | `.dev.vars` / `cf workers secrets update` | Stripe API key for `/api/billing/*`. Billing routes return 503 when unset. |
+| `STRIPE_SECRET_KEY` | secret (optional) | `.dev.vars` / `cf workers secrets update` | Stripe API key for `/api/billing/*` and the webhook, which reads the subscription from Stripe. Both return 503 when unset. |
 | `STRIPE_WEBHOOK_SECRET` | secret (optional) | `.dev.vars` / `cf workers secrets update` | Stripe webhook signing secret for `/api/webhooks/stripe`. |
 | `STRIPE_ALLOWED_PRICE_IDS` | public (optional) | `cloudflare.config.ts` (`portalWorker.env`) | Comma-separated price IDs allowed for checkout. |
 | `COGNITO_ISSUER` | public (optional) | `cloudflare.config.ts` (`portalWorker.env`) | Cognito user pool issuer, `https://cognito-idp.<region>.amazonaws.com/<poolId>`. Set together with `COGNITO_CLIENT_ID` at cutover; omit both until then. Exactly one set fails config validation. |

@@ -1,10 +1,11 @@
 import { Hono } from "hono";
-import { and, eq, lt, ne, or, sql } from "drizzle-orm";
+import { and, eq, lte, ne, sql } from "drizzle-orm";
 import { createDb } from "@/db/client";
 import { billingCustomers, entitlements, stripeEvents, subscriptionStates } from "@/db/schema";
-import { foldEvents, verifyStripeSignature, type Entitlement } from "@/domain/billing";
+import { reduceEntitlement, verifyStripeSignature, type Entitlement } from "@/domain/billing";
 import { mapStripeEvent, SIGNATURE_TOLERANCE_SEC } from "@/domain/stripeWebhook";
 import { logger } from "@/lib/logger";
+import { StripeClient } from "@/lib/stripe";
 import type { AppEnv } from "@/types/env";
 
 /**
@@ -18,11 +19,14 @@ const CLAIM_LEASE_MS = 2 * 60 * 1000;
 
 type Db = ReturnType<typeof createDb>;
 
-async function claimEvent(db: Db, eventId: string, now: Date): Promise<boolean> {
+/** `busy`: another delivery holds an unfinished claim, so Stripe has to try again later. */
+type Claim = "acquired" | "done" | "busy";
+
+async function claimEvent(db: Db, eventId: string, now: Date): Promise<Claim> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await db.insert(stripeEvents).values({ id: eventId, processedAt: now, status: "claimed" });
-      return true;
+      return "acquired";
     } catch {
       // Unique constraint: inspect the existing claim/processed row below.
     }
@@ -32,9 +36,9 @@ async function claimEvent(db: Db, eventId: string, now: Date): Promise<boolean> 
       .where(eq(stripeEvents.id, eventId))
       .limit(1);
     if (!row) continue; // released between insert and read; retry the insert
-    if (row.status === "done") return false;
+    if (row.status === "done") return "done";
     const age = now.getTime() - row.processedAt.getTime();
-    if (!Number.isFinite(age) || age < CLAIM_LEASE_MS) return false;
+    if (!Number.isFinite(age) || age < CLAIM_LEASE_MS) return "busy";
     const taken = await db
       .update(stripeEvents)
       .set({ processedAt: now, status: "claimed" })
@@ -46,25 +50,13 @@ async function claimEvent(db: Db, eventId: string, now: Date): Promise<boolean> 
         ),
       )
       .returning();
-    return taken.length > 0;
+    return taken.length > 0 ? "acquired" : "busy";
   }
-  return false;
+  return "busy";
 }
 
-function fromRow(row: typeof subscriptionStates.$inferSelect): Entitlement {
-  return {
-    plan: row.plan,
-    allowsJobs: row.allowsJobs,
-    ...(row.periodEnd ? { periodEnd: Math.floor(row.periodEnd.getTime() / 1000) } : {}),
-    lastEventCreated: row.lastEventCreated,
-    lastEventId: row.lastEventId,
-    subscriptionId: row.subscriptionId,
-    status: row.status,
-  };
-}
-
-/** Conditional write: only a strictly newer (created, id) may overwrite a subscription's state. */
-async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<void> {
+/** `next` is what Stripe says now, so it replaces anything from the same second or earlier. */
+async function saveSubscription(db: Db, userId: string, next: Entitlement): Promise<void> {
   const values = {
     userId,
     plan: next.plan,
@@ -81,13 +73,7 @@ async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<vo
     .onConflictDoUpdate({
       target: subscriptionStates.subscriptionId,
       set: values,
-      setWhere: or(
-        lt(subscriptionStates.lastEventCreated, next.lastEventCreated),
-        and(
-          eq(subscriptionStates.lastEventCreated, next.lastEventCreated),
-          lt(subscriptionStates.lastEventId, next.lastEventId),
-        ),
-      ),
+      setWhere: lte(subscriptionStates.lastEventCreated, next.lastEventCreated),
     });
 }
 
@@ -126,7 +112,8 @@ async function releaseClaim(db: Db, eventId: string): Promise<void> {
 
 webhooks.post("/stripe", async (c) => {
   const secret = (c.env.STRIPE_WEBHOOK_SECRET ?? "").trim();
-  if (!secret) return c.text("webhook_not_configured", 503);
+  const apiKey = (c.env.STRIPE_SECRET_KEY ?? "").trim();
+  if (!secret || !apiKey) return c.text("webhook_not_configured", 503);
 
   // The signature covers the exact raw bytes, so never re-serialize.
   const rawBody = await c.req.text();
@@ -151,7 +138,9 @@ webhooks.post("/stripe", async (c) => {
   const db = createDb(c.env.DB);
   const eventId = mapped.event.id;
   const now = new Date(nowSec * 1000);
-  if (!(await claimEvent(db, eventId, now))) return c.text("duplicate", 200);
+  const claim = await claimEvent(db, eventId, now);
+  if (claim === "done") return c.text("duplicate", 200);
+  if (claim === "busy") return c.text("busy", 503);
 
   try {
     const [customer] = await db
@@ -165,18 +154,13 @@ webhooks.post("/stripe", async (c) => {
       await releaseClaim(db, eventId);
       return c.text("unknown_customer", 200);
     }
-    const [prevRow] = await db
-      .select()
-      .from(subscriptionStates)
-      .where(eq(subscriptionStates.subscriptionId, mapped.event.subscriptionId))
-      .limit(1);
-    const prev = prevRow ? fromRow(prevRow) : undefined;
-    const lite = {
-      ...mapped.event,
-      plan: mapped.event.plan ?? prev?.plan ?? "",
-    };
-    const next = foldEvents([lite], prev);
-    if (next && next !== prev) await putIfNewer(db, customer.userId, next);
+    // Events don't arrive in order, and same-second ones can't be ordered at all, so ask Stripe.
+    const { created, subscriptionId } = mapped.event;
+    const object = await new StripeClient(apiKey).getSubscription(subscriptionId);
+    const current = mapStripeEvent({ id: eventId, created, type: "customer.subscription.updated", data: { object } });
+    if (!current) throw new Error("unreadable_subscription");
+    const state = reduceEntitlement(undefined, { ...current.event, plan: current.event.plan ?? "" });
+    await saveSubscription(db, customer.userId, state);
     // Also on a stale event, so a retry completes a refresh that failed.
     await refreshEntitlement(db, customer.userId);
     await db.update(stripeEvents).set({ status: "done" }).where(eq(stripeEvents.id, eventId));

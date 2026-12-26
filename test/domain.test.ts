@@ -214,6 +214,23 @@ describe("sanitize, catalog, artifact", () => {
     expect(userSafeMessage("arn:aws:s3:::my-bucket/key")).not.toContain("my-bucket");
   });
 
+  it("keeps ordinary lines that start with \"at\" and removes stack frames", () => {
+    const message = "at least one input file is required";
+    expect(userSafeMessage(message)).toBe(message);
+    const stack = [
+      "Failed",
+      "    at processFile (/srv/app/main.js:10:2)",
+      "    at /srv/app/main.js:3:1",
+      "    at new Promise (<anonymous>)",
+    ].join("\n");
+    expect(userSafeMessage(stack)).toBe("Failed");
+  });
+
+  it("redacts dualstack S3 hosts", () => {
+    const out = userSafeMessage("https://private-bucket.s3.dualstack.us-east-1.amazonaws.com/key");
+    expect(out).not.toContain("private-bucket");
+  });
+
   it("redacts signatures, bearer tokens and JWTs for logs", () => {
     const out = redactForLog("Authorization: Bearer abc123 https://x/f?X-Amz-Signature=deadbeef");
     expect(out).not.toContain("abc123");

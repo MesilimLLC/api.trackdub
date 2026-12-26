@@ -14,8 +14,9 @@ const bindings = {
   ...DUB_SETTINGS,
 };
 
+let aws: FakeAws;
 beforeEach(() => {
-  FakeAws.install();
+  aws = FakeAws.install();
 });
 
 const USERS = {
@@ -230,6 +231,72 @@ describe("dubs backend port", () => {
     const refused = results.find((r) => r.status === 403)!;
     expect(((await refused.json()) as { error: { details: { reason: string } } }).error.details.reason).toBe(reason);
     expect(await db.select().from(dubJobs).where(eq(dubJobs.userId, userId))).toHaveLength(1);
+  });
+
+  /** A user with no jobs, an upload and no quota in the way. */
+  async function freshJobs() {
+    await setConfig();
+    const cookie = await signIn(USERS.race.email, USERS.race.password);
+    const userId = await userIdOf(cookie);
+    const filePath = await uploadMedia(cookie);
+    const db = createDb(bindings.DB);
+    await db.delete(dubJobs).where(eq(dubJobs.userId, userId));
+    await db.delete(idempotency).where(eq(idempotency.userId, userId));
+    const create = async (over: Record<string, unknown> = {}) => {
+      const res = await createJob(cookie, filePath, over);
+      return { status: res.status, id: ((await res.json()) as { id?: string }).id };
+    };
+    return { cookie, userId, db, create };
+  }
+
+  it("answers with the job the key was claimed for while this request was running", async () => {
+    const { userId, db, create } = await freshJobs();
+    await create({ targetLanguage: "es" });
+    const other = await create({ targetLanguage: "fr" });
+    aws.before("s3:GET", async () => {
+      await db.insert(idempotency).values({
+        id: await hashKey(userId, "taken"),
+        userId,
+        jobId: other.id!,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    });
+
+    const res = await create({ targetLanguage: "es", idempotencyKey: "taken" });
+
+    expect(res).toEqual({ status: 200, id: other.id });
+  });
+
+  it("does not insert a job for a claim that was taken away", async () => {
+    const { userId, db, create } = await freshJobs();
+    await bindings.DB.prepare(
+      "CREATE TRIGGER displace AFTER INSERT ON idempotency BEGIN DELETE FROM idempotency WHERE id = NEW.id; END",
+    ).run();
+    try {
+      expect((await create({ idempotencyKey: "displaced" })).status).toBe(409);
+      expect(await db.select().from(dubJobs).where(eq(dubJobs.userId, userId))).toHaveLength(0);
+    } finally {
+      await bindings.DB.prepare("DROP TRIGGER displace").run();
+    }
+  });
+
+  it("does not cancel a job whose usage can't be recorded", async () => {
+    const { cookie, db, create } = await freshJobs();
+    const { id } = await create();
+    const cancel = () =>
+      app.request(`/api/dubs/${id}`, { method: "DELETE", headers: { Cookie: cookie, Origin: PORTAL } }, bindings);
+    await bindings.DB.prepare(
+      "CREATE TRIGGER no_usage BEFORE INSERT ON usage_records BEGIN SELECT RAISE(ABORT, 'down'); END",
+    ).run();
+    try {
+      expect((await cancel()).status).toBe(500);
+      const [job] = await db.select().from(dubJobs).where(eq(dubJobs.id, id!));
+      expect(job?.status).toBe("Queued");
+    } finally {
+      await bindings.DB.prepare("DROP TRIGGER no_usage").run();
+    }
+    expect((await cancel()).status).toBe(200);
   });
 
   it("records a usage row when canceling makes a job terminal", async () => {

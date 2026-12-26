@@ -89,8 +89,8 @@ billing.post("/checkout", validate("json", checkoutSchema), async (c) => {
   if (!checkoutPriceAllowed(priceId, allowedPriceIds)) {
     throw ApiError.badRequest("Price is not allowed");
   }
-  const customerId = await ensureCustomer(db, stripe, user);
   try {
+    const customerId = await ensureCustomer(db, stripe, user);
     const url = await stripe.createCheckout({
       customerId,
       priceId,
@@ -116,8 +116,8 @@ billing.post("/portal", async (c) => {
   const db = createDb(c.env.DB);
   const { stripe, portalOrigin } = stripeDeps(c.env);
   await requireBillingEnabled(db);
-  const customerId = await ensureCustomer(db, stripe, user);
   try {
+    const customerId = await ensureCustomer(db, stripe, user);
     const url = await stripe.createPortalSession({
       customerId,
       returnUrl: `${portalOrigin}/billing`,

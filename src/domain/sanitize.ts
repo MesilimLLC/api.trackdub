@@ -8,7 +8,7 @@ const SIGNED_PARAM =
 const S3_URI = /\bs3a?:\/\/[^\s"'<>]*/gi;
 const ARN = /\barn:[A-Za-z0-9-]*:[^\s"'<>,;]*/g;
 const S3_HOST =
-  /\b(?:[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\.)?s3[.-](?:[a-z0-9-]+\.)?amazonaws\.com(?:\.cn)?(?:\/[^\s"'<>]*)?/gi;
+  /\b(?:[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\.)?s3[.-](?:dualstack\.)?(?:[a-z0-9-]+\.)?amazonaws\.com(?:\.cn)?(?:\/[^\s"'<>]*)?/gi;
 const BUCKET_WORD = /\b(bucket)\s+(?:named\s+)?["'`]?[a-z0-9][a-z0-9.-]{2,62}["'`]?/gi;
 const WIN_PATH = /\b[A-Za-z]:[\\/][^\s"'<>|*?:]*/g;
 const UNC_PATH = /\\\\[^\s"'<>\\]+(?:\\[^\s"'<>\\]+)*/g;
@@ -20,7 +20,8 @@ const ABS_SINGLE = /(?<![A-Za-z0-9:/])\/[A-Za-z0-9._@~+-]+(?![A-Za-z0-9._@~+-])/
 const REL_PATH =
   /(?<![A-Za-z0-9._@~+-])(?:[A-Za-z0-9._@~+-]+\/)+[A-Za-z0-9._@~+-]+\.[A-Za-z0-9]{1,8}\b/g;
 const HOME_PATH = /(?<![A-Za-z0-9])~\/[^\s"'<>]*/g;
-const STACK_FRAME_LINE = /^[ \t]*at\s+.*$/gm;
+// A whole line is a frame only if it ends like one: a file position, `(native)` or `(<anonymous>)`.
+const STACK_FRAME_LINE = /^[ \t]*at\s+(?:.*[\\/.>]\S*:\d+(?::\d+)?\)?|.*\((?:native|<anonymous>)\))[ \t]*$/gm;
 const STACK_FRAME_INLINE = /\bat\s+(?:async\s+)?[^\s()]+\s+\([^)]*\)/g;
 const STACK_FRAME_BARE = /\bat\s+[^\s()]*[\\/][^\s()]*:\d+(?::\d+)?/g;
 

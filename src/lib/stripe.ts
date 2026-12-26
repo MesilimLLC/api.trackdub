@@ -31,27 +31,27 @@ export class StripeClient {
     private readonly fetchImpl?: FetchLike,
   ) {}
 
-  private async post(
-    path: string,
-    params: Record<string, string>,
-    idempotencyKey?: string,
-  ): Promise<Record<string, unknown>> {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.secretKey}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    };
-    if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  private async request(path: string, init: RequestInit): Promise<Record<string, unknown>> {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.secretKey}`);
     const doFetch = this.fetchImpl ?? fetch;
-    const res = await doFetch(`https://api.stripe.com${path}`, {
-      method: "POST",
-      headers,
-      body: new URLSearchParams(params).toString(),
-    });
+    const res = await doFetch(`https://api.stripe.com${path}`, { ...init, headers });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       throw new StripeApiError(`stripe_http_${res.status}`, res.status, detail.slice(0, 200));
     }
     return (await res.json()) as Record<string, unknown>;
+  }
+
+  private post(path: string, params: Record<string, string>, idempotencyKey?: string) {
+    const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
+    if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+    return this.request(path, { method: "POST", headers, body: new URLSearchParams(params).toString() });
+  }
+
+  /** The subscription as Stripe has it now, canceled ones included. */
+  getSubscription(id: string): Promise<Record<string, unknown>> {
+    return this.request(`/v1/subscriptions/${encodeURIComponent(id)}`, { method: "GET" });
   }
 
   /** Creates the user's Stripe customer at most once (idempotency keyed on sub). */

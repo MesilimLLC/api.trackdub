@@ -181,6 +181,10 @@ async function insertJob(
   body: z.infer<typeof createJobSchema>,
   { id, idemId, now, withinQuota }: { id: string; idemId: string | null; now: Date; withinQuota: SQL | undefined },
 ) {
+  // A request that lost its claim must not insert: another one may be creating this key's job.
+  const holdsClaim = idemId
+    ? sql`exists (select 1 from ${idempotency} where ${idempotency.id} = ${idemId} and ${idempotency.jobId} = ${id})`
+    : sql`true`;
   let inserted: { id: string }[];
   try {
     inserted = await db.all<{ id: string }>(sql`
@@ -189,7 +193,7 @@ async function insertJob(
          progress_percent, batch_state, batch_state_at, created_at, updated_at)
       select ${id}, ${userId}, ${body.projectName}, ${body.sourceLanguage}, ${body.targetLanguage}, 'Queued',
         ${body.inputMediaPath}, 0, 'submit', ${now.getTime()}, ${now.getTime()}, ${now.getTime()}
-      where ${withinQuota ?? sql`true`}
+      where (${withinQuota ?? sql`true`}) and ${holdsClaim}
       on conflict do nothing
       returning id
     `);
@@ -203,14 +207,17 @@ async function insertJob(
   const active = await findActiveJob(db, userId, body);
   if (idemId) {
     if (active) {
-      await db.update(idempotency).set({ jobId: active.id, updatedAt: now }).where(eq(idempotency.id, idemId));
+      await db
+        .update(idempotency)
+        .set({ jobId: active.id, updatedAt: now })
+        .where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, id)));
     } else {
       await releaseIdempotencyKey(db, idemId, id);
     }
   }
   if (!active) {
     await enforceAdmission(db, userId, now); // throws if it was the quota that stopped the insert
-    throw ApiError.conflict("The same job has just ended. Please try again.");
+    throw ApiError.conflict("The job could not be created. Please try again.");
   }
   return active;
 }
@@ -522,8 +529,9 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
   // A repeat of an active job costs nothing, so it is answered before any quota can refuse it.
   const duplicate = await findActiveJob(db, user.id, body);
   if (duplicate) {
-    if (idemId) await claimIdempotencyKey(db, user.id, idemId, duplicate.id, now);
-    return c.json(toDubJobDto(duplicate), 200);
+    // A concurrent request may have claimed the key for another job first.
+    const claimed = idemId && (await claimIdempotencyKey(db, user.id, idemId, duplicate.id, now));
+    return c.json(toDubJobDto(claimed || duplicate), 200);
   }
 
   const withinQuota = await enforceAdmission(db, user.id, now);
@@ -569,7 +577,7 @@ dubs.delete("/:jobId", async (c) => {
   await loadOwnedJob(db, user.id, jobId);
 
   const now = new Date();
-  const cancelled = await db
+  const cancel = db
     .update(dubJobs)
     .set({
       status: "Cancelled",
@@ -586,6 +594,26 @@ dubs.delete("/:jobId", async (c) => {
       ),
     )
     .returning();
+  // The usage record is written in the same transaction: cancel makes the job terminal and no worker event follows.
+  const recordUsage = db
+    .insert(usageRecords)
+    .select(
+      db
+        .select({
+          id: dubJobs.id,
+          userId: dubJobs.userId,
+          source: dubJobs.sourceLanguage,
+          target: dubJobs.targetLanguage,
+          inputSeconds: sql<number | null>`null`.as("input_seconds"),
+          finalStatus: dubJobs.status,
+          createdAt: sql<Date>`${now.getTime()}`.as("created_at"),
+          updatedAt: sql<Date>`${now.getTime()}`.as("updated_at"),
+        })
+        .from(dubJobs)
+        .where(and(eq(dubJobs.id, jobId), eq(dubJobs.userId, user.id), eq(dubJobs.status, "Cancelled"))),
+    )
+    .onConflictDoNothing();
+  const [cancelled] = await db.batch([cancel, recordUsage]);
 
   const updated = cancelled[0];
   if (!updated) {
@@ -594,20 +622,6 @@ dubs.delete("/:jobId", async (c) => {
   }
 
   await DubPipeline.from(c.env)?.stop(updated);
-
-  // Cancel made the job terminal: record usage here (no worker event follows).
-  await db
-    .insert(usageRecords)
-    .values({
-      id: updated.id,
-      userId: user.id,
-      source: updated.sourceLanguage,
-      target: updated.targetLanguage,
-      finalStatus: updated.status,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing();
 
   return c.json(toDubJobDto(updated));
 });

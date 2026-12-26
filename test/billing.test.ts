@@ -1,12 +1,12 @@
 import { env } from "cloudflare:test";
 import { createHmac } from "node:crypto";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import app from "@/index";
 import { createAuth } from "@/auth";
 import { provisionUser } from "@/auth/provision";
 import { createDb } from "@/db/client";
-import { appConfig, billingCustomers, entitlements, stripeEvents } from "@/db/schema";
+import { appConfig, billingCustomers, entitlements, stripeEvents, subscriptionStates } from "@/db/schema";
 import type { Bindings } from "@/types/env";
 
 const WEBHOOK_SECRET = "whsec_test_secret";
@@ -32,6 +32,17 @@ beforeAll(async () => {
     email: USER.email,
     name: USER.name,
     tempPassword: USER.password,
+  });
+});
+
+/** What Stripe answers when asked for a subscription. */
+const stripeNow = new Map<string, unknown>();
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const id = String(input instanceof Request ? input.url : input).split("/v1/subscriptions/")[1] ?? "";
+    const found = stripeNow.get(id);
+    return new Response(JSON.stringify(found ?? {}), { status: found ? 200 : 500 });
   });
 });
 
@@ -112,7 +123,11 @@ async function postWebhook(
   payload: string,
   signature = sign(payload, Math.floor(Date.now() / 1000)),
   bindings: Bindings = baseBindings,
+  current?: string,
 ) {
+  // Unless told otherwise, Stripe's subscription is as the event describes it.
+  const object = JSON.parse(current ?? payload).data?.object;
+  if (object?.id) stripeNow.set(object.id, object);
   return app.request(
     "/api/webhooks/stripe",
     {
@@ -205,9 +220,9 @@ describe("Stripe webhook", () => {
     const userId = await userIdOf(cookie);
     await linkCustomer(userId);
     const db = createDb(baseBindings.DB);
-    const send = async (id: string, created: number, status: string, subscription: string) => {
-      const body = subEvent(id, created, status, "customer.subscription.updated", "cus_1", subscription);
-      expect((await postWebhook(body)).status).toBe(200);
+    const send = async (id: string, created: number, status: string, subscription: string, currently = status) => {
+      const make = (s: string) => subEvent(id, created, s, "customer.subscription.updated", "cus_1", subscription);
+      expect((await postWebhook(make(status), undefined, baseBindings, make(currently))).status).toBe(200);
       const [row] = await db.select().from(entitlements).where(eq(entitlements.id, userId)).limit(1);
       return row;
     };
@@ -218,12 +233,47 @@ describe("Stripe webhook", () => {
       allowsJobs: true,
       subscriptionId: "sub_a",
     });
-    expect(await send("evt_b_stale", 5001, "active", "sub_b")).toMatchObject({ subscriptionId: "sub_a" });
+    expect(await send("evt_b_stale", 5001, "active", "sub_b", "canceled")).toMatchObject({ subscriptionId: "sub_a" });
     expect(await send("evt_a_off", 5003, "canceled", "sub_a")).toMatchObject({ allowsJobs: false });
   });
 
-  it("reclaims a stale claimed event and treats a recent claim as duplicate", async () => {
+  it.each([
+    ["sub_fwd", ["evt_z", "evt_a"]],
+    ["sub_rev", ["evt_a", "evt_z"]],
+  ])("takes Stripe's current state for same-second events (%s)", async (subscription, order) => {
+    const cookie = await signIn();
+    const userId = await userIdOf(cookie);
+    await linkCustomer(userId);
     const db = createDb(baseBindings.DB);
+    await db.delete(subscriptionStates).where(eq(subscriptionStates.userId, userId));
+    await db.delete(entitlements).where(eq(entitlements.id, userId));
+    const make = (id: string, status: string) =>
+      subEvent(id, 7000, status, "customer.subscription.updated", "cus_1", subscription);
+
+    for (const id of order) {
+      const id2 = `${id}_${subscription}`;
+      const sent = make(id2, id === "evt_z" ? "incomplete" : "active");
+      expect((await postWebhook(sent, undefined, baseBindings, make(id2, "active"))).status).toBe(200);
+    }
+
+    const [row] = await db.select().from(entitlements).where(eq(entitlements.id, userId)).limit(1);
+    expect(row).toMatchObject({ allowsJobs: true, status: "active" });
+  });
+
+  it("asks for a retry when Stripe can't be read", async () => {
+    const cookie = await signIn();
+    await linkCustomer(await userIdOf(cookie));
+    const db = createDb(baseBindings.DB);
+    const body = subEvent("evt_down", 8000, "active", "customer.subscription.updated", "cus_1", "sub_down");
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 500 }));
+
+    expect((await postWebhook(body)).status).toBe(500);
+    expect(await db.select().from(stripeEvents).where(eq(stripeEvents.id, "evt_down"))).toHaveLength(0);
+  });
+
+  it("reclaims a stale claimed event and asks to retry a recent claim", async () => {
+    const db = createDb(baseBindings.DB);
+    await linkCustomer(await userIdOf(await signIn()));
     const stale = new Date(Date.now() - 3 * 60 * 1000);
     await db.insert(stripeEvents).values({ id: "evt_stale", processedAt: stale, status: "claimed" });
     const res = await postWebhook(subEvent("evt_stale", 1000, "active"));
@@ -240,7 +290,8 @@ describe("Stripe webhook", () => {
       .insert(stripeEvents)
       .values({ id: "evt_recent", processedAt: new Date(), status: "claimed" });
     const recent = await postWebhook(subEvent("evt_recent", 1000, "active"));
-    expect(await recent.text()).toBe("duplicate");
+    expect(recent.status).toBe(503);
+    expect(await recent.text()).toBe("busy");
   });
 });
 
@@ -296,6 +347,26 @@ describe("billing checkout and portal", () => {
       },
       { ...baseBindings, STRIPE_ALLOWED_PRICE_IDS: "" },
     );
+    expect(res.status).toBe(503);
+  });
+
+  it.each(["checkout", "portal"])("reports %s as unavailable when Stripe can't create the customer", async (route) => {
+    await setBillingEnabled(true);
+    const cookie = await signIn();
+    const userId = await userIdOf(cookie);
+    await createDb(baseBindings.DB).delete(billingCustomers).where(eq(billingCustomers.userId, userId));
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 500 }));
+
+    const res = await app.request(
+      `/api/billing/${route}`,
+      {
+        method: "POST",
+        headers: { ...jsonHeaders, Cookie: cookie },
+        body: JSON.stringify({ priceId: "price_ok" }),
+      },
+      baseBindings,
+    );
+
     expect(res.status).toBe(503);
   });
 
