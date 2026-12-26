@@ -22,6 +22,7 @@ const USERS = {
   quota: { email: "port-quota@example.com", name: "Quota User", password: "correct-horse-battery-staple" },
   idem: { email: "port-idem@example.com", name: "Idem User", password: "correct-horse-battery-staple" },
   usage: { email: "port-usage@example.com", name: "Usage User", password: "correct-horse-battery-staple" },
+  race: { email: "port-race@example.com", name: "Race User", password: "correct-horse-battery-staple" },
 };
 
 const PORTAL = "https://portal.trackdub.com";
@@ -154,7 +155,7 @@ describe("dubs backend port", () => {
       id: staleHash,
       userId,
       jobId: "missing-job",
-      createdAt: new Date(),
+      createdAt: new Date(Date.now() - 5 * 60 * 1000),
       updatedAt: new Date(),
     });
     const recovered = await createJob(cookie, filePath, { idempotencyKey: staleKey });
@@ -188,6 +189,47 @@ describe("dubs backend port", () => {
       .from(idempotency)
       .where(eq(idempotency.id, await hashKey(userId, "second-key")));
     expect(claim?.jobId).toBe(jobA.id);
+  });
+
+  it("does not take over a key whose job is still being created", async () => {
+    await setConfig();
+    const cookie = await signIn(USERS.race.email, USERS.race.password);
+    const userId = await userIdOf(cookie);
+    const filePath = await uploadMedia(cookie);
+    const db = createDb(bindings.DB);
+    await db.insert(idempotency).values({
+      id: await hashKey(userId, "in-flight"),
+      userId,
+      jobId: "not-inserted-yet",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const res = await createJob(cookie, filePath, { idempotencyKey: "in-flight" });
+
+    expect(res.status).toBe(409);
+    expect(await db.select().from(dubJobs).where(eq(dubJobs.userId, userId))).toHaveLength(0);
+  });
+
+  it.each([
+    ["active", { maxActive: 1, maxPerDay: 100 }, "active_limit"],
+    ["daily", { maxActive: 100, maxPerDay: 1 }, "daily_limit"],
+  ])("holds the %s limit against concurrent submissions", async (_name, limits, reason) => {
+    await setConfig(limits);
+    const cookie = await signIn(USERS.race.email, USERS.race.password);
+    const userId = await userIdOf(cookie);
+    const filePath = await uploadMedia(cookie);
+    const db = createDb(bindings.DB);
+    await db.delete(dubJobs).where(eq(dubJobs.userId, userId));
+
+    const results = await Promise.all(
+      ["es", "fr", "de", "it"].map((targetLanguage) => createJob(cookie, filePath, { targetLanguage })),
+    );
+
+    expect(results.map((r) => r.status).sort()).toEqual([201, 403, 403, 403]);
+    const refused = results.find((r) => r.status === 403)!;
+    expect(((await refused.json()) as { error: { details: { reason: string } } }).error.details.reason).toBe(reason);
+    expect(await db.select().from(dubJobs).where(eq(dubJobs.userId, userId))).toHaveLength(1);
   });
 
   it("records a usage row when canceling makes a job terminal", async () => {

@@ -1,7 +1,7 @@
 import { Hono } from "hono";
-import { and, eq, lt, ne, or } from "drizzle-orm";
+import { and, eq, lt, ne, or, sql } from "drizzle-orm";
 import { createDb } from "@/db/client";
-import { billingCustomers, entitlements, stripeEvents } from "@/db/schema";
+import { billingCustomers, entitlements, stripeEvents, subscriptionStates } from "@/db/schema";
 import { foldEvents, verifyStripeSignature, type Entitlement } from "@/domain/billing";
 import { mapStripeEvent, SIGNATURE_TOLERANCE_SEC } from "@/domain/stripeWebhook";
 import { logger } from "@/lib/logger";
@@ -51,7 +51,7 @@ async function claimEvent(db: Db, eventId: string, now: Date): Promise<boolean> 
   return false;
 }
 
-function fromRow(row: typeof entitlements.$inferSelect): Entitlement {
+function fromRow(row: typeof subscriptionStates.$inferSelect): Entitlement {
   return {
     plan: row.plan,
     allowsJobs: row.allowsJobs,
@@ -63,9 +63,8 @@ function fromRow(row: typeof entitlements.$inferSelect): Entitlement {
   };
 }
 
-/** Conditional write: only a strictly newer (created, id) may overwrite. */
-async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<boolean> {
-  const now = new Date();
+/** Conditional write: only a strictly newer (created, id) may overwrite a subscription's state. */
+async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<void> {
   const values = {
     userId,
     plan: next.plan,
@@ -73,26 +72,49 @@ async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<bo
     periodEnd: next.periodEnd !== undefined ? new Date(next.periodEnd * 1000) : null,
     lastEventCreated: next.lastEventCreated,
     lastEventId: next.lastEventId,
-    subscriptionId: next.subscriptionId,
     status: next.status,
-    updatedAt: now,
+    updatedAt: new Date(),
   };
-  const written = await db
-    .insert(entitlements)
-    .values({ id: userId, createdAt: now, ...values })
+  await db
+    .insert(subscriptionStates)
+    .values({ subscriptionId: next.subscriptionId, ...values })
     .onConflictDoUpdate({
-      target: entitlements.id,
+      target: subscriptionStates.subscriptionId,
       set: values,
       setWhere: or(
-        lt(entitlements.lastEventCreated, next.lastEventCreated),
+        lt(subscriptionStates.lastEventCreated, next.lastEventCreated),
         and(
-          eq(entitlements.lastEventCreated, next.lastEventCreated),
-          lt(entitlements.lastEventId, next.lastEventId),
+          eq(subscriptionStates.lastEventCreated, next.lastEventCreated),
+          lt(subscriptionStates.lastEventId, next.lastEventId),
         ),
       ),
-    })
-    .returning();
-  return written.length > 0;
+    });
+}
+
+/**
+ * Sets the user's entitlement from their subscriptions: an entitled one wins, then the latest.
+ * One statement, so concurrent events for different subscriptions can't leave a stale result.
+ */
+async function refreshEntitlement(db: Db, userId: string): Promise<void> {
+  const now = Date.now();
+  await db.run(sql`
+    insert into ${entitlements}
+      (id, user_id, plan, allows_jobs, period_end, last_event_created, last_event_id, subscription_id, status, created_at, updated_at)
+    select user_id, user_id, plan, allows_jobs, period_end, last_event_created, last_event_id, subscription_id, status, ${now}, ${now}
+    from ${subscriptionStates}
+    where ${subscriptionStates.userId} = ${userId}
+    order by allows_jobs desc, last_event_created desc, last_event_id desc
+    limit 1
+    on conflict (id) do update set
+      plan = excluded.plan,
+      allows_jobs = excluded.allows_jobs,
+      period_end = excluded.period_end,
+      last_event_created = excluded.last_event_created,
+      last_event_id = excluded.last_event_id,
+      subscription_id = excluded.subscription_id,
+      status = excluded.status,
+      updated_at = excluded.updated_at
+  `);
 }
 
 /** Drops an unfinished claim so a redelivery of the event is processed. */
@@ -145,8 +167,8 @@ webhooks.post("/stripe", async (c) => {
     }
     const [prevRow] = await db
       .select()
-      .from(entitlements)
-      .where(eq(entitlements.id, customer.userId))
+      .from(subscriptionStates)
+      .where(eq(subscriptionStates.subscriptionId, mapped.event.subscriptionId))
       .limit(1);
     const prev = prevRow ? fromRow(prevRow) : undefined;
     const lite = {
@@ -155,6 +177,8 @@ webhooks.post("/stripe", async (c) => {
     };
     const next = foldEvents([lite], prev);
     if (next && next !== prev) await putIfNewer(db, customer.userId, next);
+    // Also on a stale event, so a retry completes a refresh that failed.
+    await refreshEntitlement(db, customer.userId);
     await db.update(stripeEvents).set({ status: "done" }).where(eq(stripeEvents.id, eventId));
     return c.text("ok", 200);
   } catch (err) {

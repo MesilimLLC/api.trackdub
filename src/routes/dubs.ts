@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { createDb } from "@/db/client";
 import { appConfig, dubJobs, entitlements, idempotency, usageRecords } from "@/db/schema";
@@ -96,6 +96,9 @@ async function loadOwnedJob(db: ReturnType<typeof createDb>, userId: string, job
   return row;
 }
 
+/** A claim without a job is in flight until this old, then abandoned. */
+const CLAIM_LEASE_MS = 60 * 1000;
+
 /** Returns the job a reused idempotency key already created, releasing stale claims. */
 async function findIdempotentJob(
   db: ReturnType<typeof createDb>,
@@ -114,6 +117,9 @@ async function findIdempotentJob(
     .where(and(eq(dubJobs.id, claim.jobId), eq(dubJobs.userId, userId)))
     .limit(1);
   if (job) return job;
+  if (Date.now() - claim.createdAt.getTime() < CLAIM_LEASE_MS) {
+    throw ApiError.conflict("Idempotency key is being used by another request");
+  }
   // Stale claim pointing at a nonexistent job: release it so the retry proceeds.
   await db
     .delete(idempotency)
@@ -165,33 +171,28 @@ async function releaseIdempotencyKey(db: ReturnType<typeof createDb>, idemId: st
   await db.delete(idempotency).where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, jobId)));
 }
 
-/** Inserts the job, or returns the identical active job that a concurrent request inserted first. */
+/**
+ * Inserts the job if it is within quota, or returns the identical active job that a concurrent request inserted
+ * first. The quota is part of the insert, so parallel requests can't all pass it.
+ */
 async function insertJob(
   db: ReturnType<typeof createDb>,
   userId: string,
   body: z.infer<typeof createJobSchema>,
-  { id, idemId, now }: { id: string; idemId: string | null; now: Date },
+  { id, idemId, now, withinQuota }: { id: string; idemId: string | null; now: Date; withinQuota: SQL | undefined },
 ) {
   let inserted: { id: string }[];
   try {
-    inserted = await db
-      .insert(dubJobs)
-      .values({
-        id,
-        userId,
-        projectName: body.projectName,
-        sourceLanguage: body.sourceLanguage,
-        targetLanguage: body.targetLanguage,
-        status: "Queued",
-        inputMediaPath: body.inputMediaPath,
-        progressPercent: 0,
-        batchState: "submit",
-        batchStateAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing()
-      .returning({ id: dubJobs.id });
+    inserted = await db.all<{ id: string }>(sql`
+      insert into ${dubJobs}
+        (id, user_id, project_name, source_language, target_language, status, input_media_path,
+         progress_percent, batch_state, batch_state_at, created_at, updated_at)
+      select ${id}, ${userId}, ${body.projectName}, ${body.sourceLanguage}, ${body.targetLanguage}, 'Queued',
+        ${body.inputMediaPath}, 0, 'submit', ${now.getTime()}, ${now.getTime()}, ${now.getTime()}
+      where ${withinQuota ?? sql`true`}
+      on conflict do nothing
+      returning id
+    `);
   } catch (err) {
     // Never leave a claim pointing at a job that does not exist.
     if (idemId) await releaseIdempotencyKey(db, idemId, id);
@@ -207,11 +208,17 @@ async function insertJob(
       await releaseIdempotencyKey(db, idemId, id);
     }
   }
-  if (!active) throw ApiError.conflict("The same job has just ended. Please try again.");
+  if (!active) {
+    await enforceAdmission(db, userId, now); // throws if it was the quota that stopped the insert
+    throw ApiError.conflict("The same job has just ended. Please try again.");
+  }
   return active;
 }
 
-/** Throws when the configured quotas or billing refuse a new job. No config row means no limits. */
+/**
+ * Throws when the configured quotas or billing refuse a new job. Returns the quota condition the insert must
+ * still meet. No config row means no limits.
+ */
 async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string, now: Date) {
   const [cfgRow] = await db
     .select()
@@ -220,20 +227,14 @@ async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string,
     .limit(1);
   if (!cfgRow) return;
   const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  const activeRows = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(dubJobs)
-    .where(
-      and(
-        eq(dubJobs.userId, userId),
-        inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
-        isNotNull(dubJobs.batchState), // jobs from before the Batch integration never run
-      ),
-    );
-  const todayRows = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(dubJobs)
-    .where(and(eq(dubJobs.userId, userId), gte(dubJobs.createdAt, dayStart)));
+  const active = and(
+    eq(dubJobs.userId, userId),
+    inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
+    isNotNull(dubJobs.batchState), // jobs from before the Batch integration never run
+  );
+  const today = and(eq(dubJobs.userId, userId), gte(dubJobs.createdAt, dayStart));
+  const activeRows = await db.select({ count: sql<number>`count(*)` }).from(dubJobs).where(active);
+  const todayRows = await db.select({ count: sql<number>`count(*)` }).from(dubJobs).where(today);
   let entitlement: { allowsJobs: boolean; plan: string } | undefined;
   if (cfgRow.billingEnabled) {
     const [ent] = await db
@@ -261,6 +262,8 @@ async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string,
       ...(decision.plan ? { plan: decision.plan } : {}),
     });
   }
+  return sql`(select count(*) from ${dubJobs} where ${active}) < ${cfgRow.maxActive}
+    and (select count(*) from ${dubJobs} where ${today}) < ${cfgRow.maxPerDay}`;
 }
 
 /** For routes that work without new jobs being accepted, such as downloads. */
@@ -523,7 +526,7 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     return c.json(toDubJobDto(duplicate), 200);
   }
 
-  await enforceAdmission(db, user.id, now);
+  const withinQuota = await enforceAdmission(db, user.id, now);
 
   const id = crypto.randomUUID();
   if (idemId) {
@@ -531,7 +534,7 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     if (existing) return c.json(toDubJobDto(existing), 200);
   }
 
-  const active = await insertJob(db, user.id, body, { id, idemId, now });
+  const active = await insertJob(db, user.id, body, { id, idemId, now, withinQuota });
   if (active) return c.json(toDubJobDto(active), 200);
 
   await pipeline.submit(id);

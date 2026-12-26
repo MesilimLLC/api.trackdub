@@ -90,6 +90,7 @@ function subEvent(
   status: string,
   type = "customer.subscription.updated",
   customer = "cus_1",
+  subscription = "sub_1",
 ): string {
   return JSON.stringify({
     id,
@@ -97,7 +98,7 @@ function subEvent(
     created,
     data: {
       object: {
-        id: "sub_1",
+        id: subscription,
         customer,
         status,
         current_period_end: created + 1000,
@@ -197,6 +198,28 @@ describe("Stripe webhook", () => {
       .where(eq(stripeEvents.id, "evt_unknown"))
       .limit(1);
     expect(claim).toBeUndefined();
+  });
+
+  it("keeps access while any of a customer's subscriptions is entitled", async () => {
+    const cookie = await signIn();
+    const userId = await userIdOf(cookie);
+    await linkCustomer(userId);
+    const db = createDb(baseBindings.DB);
+    const send = async (id: string, created: number, status: string, subscription: string) => {
+      const body = subEvent(id, created, status, "customer.subscription.updated", "cus_1", subscription);
+      expect((await postWebhook(body)).status).toBe(200);
+      const [row] = await db.select().from(entitlements).where(eq(entitlements.id, userId)).limit(1);
+      return row;
+    };
+
+    // The cancellation of B arrives before the older activation of A.
+    await send("evt_b_off", 5002, "canceled", "sub_b");
+    expect(await send("evt_a_on", 5000, "active", "sub_a")).toMatchObject({
+      allowsJobs: true,
+      subscriptionId: "sub_a",
+    });
+    expect(await send("evt_b_stale", 5001, "active", "sub_b")).toMatchObject({ subscriptionId: "sub_a" });
+    expect(await send("evt_a_off", 5003, "canceled", "sub_a")).toMatchObject({ allowsJobs: false });
   });
 
   it("reclaims a stale claimed event and treats a recent claim as duplicate", async () => {

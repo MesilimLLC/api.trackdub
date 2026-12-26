@@ -157,6 +157,25 @@ export const entitlements = sqliteTable("entitlements", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
+/** One row per Stripe subscription; `entitlements` is derived from a user's rows. */
+export const subscriptionStates = sqliteTable(
+  "subscription_states",
+  {
+    subscriptionId: text("subscription_id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    plan: text("plan").notNull(),
+    allowsJobs: integer("allows_jobs", { mode: "boolean" }).notNull(),
+    periodEnd: integer("period_end", { mode: "timestamp_ms" }),
+    lastEventCreated: integer("last_event_created").notNull(),
+    lastEventId: text("last_event_id").notNull(),
+    status: text("status").notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("subscription_states_user_idx").on(table.userId)],
+);
+
 /** Stripe webhook idempotency: claimed -> done (lease-reclaimable while claimed). */
 export const stripeEvents = sqliteTable("stripe_events", {
   id: text("id").primaryKey(),
@@ -216,6 +235,7 @@ export const schema = {
   appConfig,
   invitations,
   entitlements,
+  subscriptionStates,
   stripeEvents,
   usageRecords,
   idempotency,
