@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "3b7695e9-52e3-434b-a9a0-d2b012b31748",
-  "prevId": "7c32bf59-615e-4d77-ad25-139e2f98e031",
+  "id": "bcba8ea4-01bc-4afb-8c64-dcadb5f206b0",
+  "prevId": "03723dcb-1c41-47fa-828f-bcd2c4234138",
   "tables": {
     "account": {
       "name": "account",
@@ -375,6 +375,48 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
+        },
+        "batch_state": {
+          "name": "batch_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "batch_state_at": {
+          "name": "batch_state_at",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "batch_job_id": {
+          "name": "batch_job_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "batch_task_id": {
+          "name": "batch_task_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "release_id": {
+          "name": "release_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "subtitles_path": {
+          "name": "subtitles_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
         }
       },
       "indexes": {
@@ -400,6 +442,31 @@
             "created_at"
           ],
           "isUnique": false
+        },
+        "dub_jobs_batch_state_idx": {
+          "name": "dub_jobs_batch_state_idx",
+          "columns": [
+            "batch_state"
+          ],
+          "isUnique": false
+        },
+        "dub_jobs_batch_job_id_idx": {
+          "name": "dub_jobs_batch_job_id_idx",
+          "columns": [
+            "batch_job_id"
+          ],
+          "isUnique": true
+        },
+        "dub_jobs_active_idx": {
+          "name": "dub_jobs_active_idx",
+          "columns": [
+            "user_id",
+            "input_media_path",
+            "source_language",
+            "target_language"
+          ],
+          "isUnique": true,
+          "where": "\"dub_jobs\".\"batch_state\" is not null and \"dub_jobs\".\"status\" in ('Queued', 'Running')"
         }
       },
       "foreignKeys": {

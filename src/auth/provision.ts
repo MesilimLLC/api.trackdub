@@ -33,11 +33,14 @@ export async function provisionUser(auth: Auth, input: ProvisionInput): Promise<
   }
 
   const hash = await ctx.password.hash(input.tempPassword);
-  const createdUser = await ctx.internalAdapter.createUser({
-    email,
-    name: input.name,
-    emailVerified: false,
-  });
+  const createdUser = await ctx.internalAdapter.createUser(
+    {
+      email,
+      name: input.name,
+      emailVerified: false,
+    },
+    { method: "admin" },
+  );
 
   try {
     await ctx.internalAdapter.linkAccount({

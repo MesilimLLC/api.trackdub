@@ -1,3 +1,4 @@
+import { loadDubConfig } from "@/config/env";
 import type { Bindings } from "@/types/env";
 
 export interface DubCapabilities {
@@ -8,11 +9,11 @@ export interface DubCapabilities {
 }
 
 /**
- * Explicit deployment switch. It must only be enabled when a real queue
- * consumer is deployed and monitoring the shared dub_jobs table.
+ * Explicit deployment switch. It must only be enabled when the AWS Batch
+ * environment is deployed and has been verified with real jobs.
  */
 export function isDubProcessorReady(env: Bindings): boolean {
-  return env.DUB_PROCESSOR_ENABLED === "true";
+  return env.DUB_PROCESSOR_ENABLED === "true" && loadDubConfig(env) !== null;
 }
 
 export function dubCapabilities(env: Bindings, schemaReady: boolean): DubCapabilities {
@@ -21,6 +22,6 @@ export function dubCapabilities(env: Bindings, schemaReady: boolean): DubCapabil
     jobIntake: schemaReady && jobProcessing,
     upload: schemaReady && jobProcessing,
     jobProcessing: schemaReady && jobProcessing,
-    outputDownload: schemaReady,
+    outputDownload: schemaReady && loadDubConfig(env) !== null,
   };
 }

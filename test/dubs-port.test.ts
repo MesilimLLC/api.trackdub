@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import app from "@/index";
 import { createAuth } from "@/auth";
@@ -7,11 +7,16 @@ import { provisionUser } from "@/auth/provision";
 import { createDb } from "@/db/client";
 import { appConfig, dubJobs, idempotency, usageRecords } from "@/db/schema";
 import type { Bindings } from "@/types/env";
+import { DUB_SETTINGS, FakeAws } from "./fake-aws";
 
 const bindings = {
   ...(env as unknown as Bindings),
-  DUB_PROCESSOR_ENABLED: "true",
+  ...DUB_SETTINGS,
 };
+
+beforeEach(() => {
+  FakeAws.install();
+});
 
 const USERS = {
   quota: { email: "port-quota@example.com", name: "Quota User", password: "correct-horse-battery-staple" },
@@ -121,7 +126,12 @@ describe("dubs backend port", () => {
     const first = await createJob(cookie, filePath, { projectName: "One" });
     expect(first.status).toBe(201);
 
-    const second = await createJob(cookie, filePath, { projectName: "Two" });
+    const { id } = (await first.json()) as { id: string };
+    const repeat = await createJob(cookie, filePath, { projectName: "One" });
+    expect(repeat.status).toBe(200);
+    expect(((await repeat.json()) as { id: string }).id).toBe(id);
+
+    const second = await createJob(cookie, filePath, { projectName: "Two", targetLanguage: "fr" });
     expect(second.status).toBe(403);
     const body = (await second.json()) as {
       error: { code: string; details?: { reason?: string } };
@@ -151,14 +161,15 @@ describe("dubs backend port", () => {
     expect(recovered.status).toBe(201);
 
     const key = "same-key";
-    const a = await createJob(cookie, filePath, { idempotencyKey: key, projectName: "First" });
+    const otherPath = await uploadMedia(cookie);
+    const a = await createJob(cookie, otherPath, { idempotencyKey: key, projectName: "First" });
     expect(a.status).toBe(201);
     const jobA = (await a.json()) as { id: string };
 
-    const b = await createJob(cookie, filePath, {
+    const b = await createJob(cookie, otherPath, {
       idempotencyKey: key,
       projectName: "Changed Params",
-      targetLanguage: "es",
+      targetLanguage: "fr",
     });
     expect(b.status).toBe(200);
     const jobB = (await b.json()) as { id: string; projectName: string };
@@ -166,7 +177,17 @@ describe("dubs backend port", () => {
     expect(jobB.projectName).toBe("First");
 
     const rows = await db.select().from(dubJobs).where(eq(dubJobs.userId, userId));
-    expect(rows.filter((r) => r.id === jobA.id)).toHaveLength(1);
+    expect(rows).toHaveLength(2);
+
+    // A new key that hits the active-job dedupe is pointed at that job.
+    const c = await createJob(cookie, otherPath, { idempotencyKey: "second-key" });
+    expect(c.status).toBe(200);
+    expect(((await c.json()) as { id: string }).id).toBe(jobA.id);
+    const [claim] = await db
+      .select()
+      .from(idempotency)
+      .where(eq(idempotency.id, await hashKey(userId, "second-key")));
+    expect(claim?.jobId).toBe(jobA.id);
   });
 
   it("records a usage row when canceling makes a job terminal", async () => {

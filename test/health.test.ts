@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import app from "@/index";
+import { DUB_SETTINGS } from "./fake-aws";
 import type { Bindings } from "@/types/env";
 
 const bindings = env as unknown as Bindings;
@@ -62,7 +63,11 @@ describe("health endpoints", () => {
     expect(body.availablePipelines).toContain("auth");
     expect(body.availablePipelines).toContain("dub-management");
     expect(body.availablePipelines).not.toContain("dub-processing");
-    expect(body.capabilities).toEqual({
+    // Without the AWS settings, finished dubs can't be read either
+    expect(body.capabilities).toEqual({ jobIntake: false, upload: false, jobProcessing: false, outputDownload: false });
+
+    const paused = await app.request("/api/health", {}, { ...bindings, ...DUB_SETTINGS, DUB_PROCESSOR_ENABLED: "false" });
+    expect(((await paused.json()) as typeof body).capabilities).toEqual({
       jobIntake: false,
       upload: false,
       jobProcessing: false,
@@ -70,14 +75,16 @@ describe("health endpoints", () => {
     });
   });
 
-  it("GET /api/health omits dubs when dub_jobs table is missing", async () => {
+  it.each(["no such table: dub_jobs", "no such column: batch_state"])("GET /api/health omits dubs: %s", async (error) => {
     const broken = {
       ...bindings,
       DB: {
         prepare: (sql: string) => {
-          if (sql.includes("sqlite_master") && sql.includes("dub_jobs")) {
+          if (sql.includes("batch_state") && sql.includes("dub_jobs")) {
             return {
-              first: async () => null,
+              first: async () => {
+                throw new Error(error);
+              },
             };
           }
           if (sql.trim() === "SELECT 1") {
@@ -99,11 +106,11 @@ describe("health endpoints", () => {
   it("does not advertise processing when dub_jobs is missing, even with processor enabled", async () => {
     const processorBindings = {
       ...bindings,
-      DUB_PROCESSOR_ENABLED: "true",
+      ...DUB_SETTINGS,
       DB: {
         prepare: (sql: string) => {
-          if (sql.includes("sqlite_master") && sql.includes("dub_jobs")) {
-            return { first: async () => null };
+          if (sql.includes("dub_jobs")) {
+            return { first: () => Promise.reject(new Error("no such table: dub_jobs")) };
           }
           if (sql.trim() === "SELECT 1") {
             return { first: async () => ({ "1": 1 }) };

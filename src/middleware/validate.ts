@@ -31,7 +31,8 @@ function makeValidate<Env extends { Bindings: object; Variables: object }>() {
    *   });
    */
   return function validate<K extends Target, T extends z.ZodTypeAny>(target: K, schema: T) {
-    return createMiddleware<Env & { Variables: Env["Variables"] & Record<`valid_${K}`, z.infer<T>> }>(
+    type Variables = Env["Variables"] & Record<`valid_${K}`, z.infer<T>>;
+    return createMiddleware<Env & { Variables: Variables }>(
       async (c, next) => {
         const raw =
           target === "json"
@@ -44,7 +45,7 @@ function makeValidate<Env extends { Bindings: object; Variables: object }>() {
         if (!parsed.success) {
           throw ApiError.badRequest("Validation failed", parsed.error.flatten());
         }
-        c.set(`valid_${target}`, parsed.data);
+        c.set(`valid_${target}`, parsed.data as Variables[`valid_${K}`]);
         await next();
       },
     );
