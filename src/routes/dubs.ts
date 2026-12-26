@@ -1,8 +1,10 @@
 import { Hono } from "hono";
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { createDb } from "@/db/client";
-import { dubJobs } from "@/db/schema";
+import { appConfig, dubJobs, entitlements, idempotency, usageRecords } from "@/db/schema";
+import { admit } from "@/domain/admission";
 import { requireAuth } from "@/middleware/auth";
 import { validate } from "@/middleware/validate";
 import { ApiError } from "@/lib/errors";
@@ -47,6 +49,7 @@ const createJobSchema = z
     sourceLanguage: z.string().trim().min(2).max(16),
     targetLanguage: z.string().trim().min(2).max(16),
     inputMediaPath: z.string().trim().min(1).max(1024),
+    idempotencyKey: z.string().trim().min(1).max(200).optional(),
   })
   .superRefine((body, ctx) => {
     if (!isKnownLanguageCode(body.sourceLanguage)) {
@@ -91,6 +94,183 @@ async function loadOwnedJob(db: ReturnType<typeof createDb>, userId: string, job
   const row = rows[0];
   if (!row) throw ApiError.notFound("Job not found");
   return row;
+}
+
+/** A claim without a job is in flight until this old, then abandoned. */
+const CLAIM_LEASE_MS = 60 * 1000;
+
+/** Returns the job a reused idempotency key already created, releasing stale claims. */
+async function findIdempotentJob(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  idemId: string,
+) {
+  const [claim] = await db
+    .select()
+    .from(idempotency)
+    .where(and(eq(idempotency.id, idemId), eq(idempotency.userId, userId)))
+    .limit(1);
+  if (!claim) return undefined;
+  const [job] = await db
+    .select()
+    .from(dubJobs)
+    .where(and(eq(dubJobs.id, claim.jobId), eq(dubJobs.userId, userId)))
+    .limit(1);
+  if (job) return job;
+  if (Date.now() - claim.createdAt.getTime() < CLAIM_LEASE_MS) {
+    throw ApiError.conflict("Idempotency key is being used by another request");
+  }
+  // Stale claim pointing at a nonexistent job: release it so the retry proceeds.
+  await db
+    .delete(idempotency)
+    .where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, claim.jobId)));
+  return undefined;
+}
+
+async function findActiveJob(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  job: { inputMediaPath: string; sourceLanguage: string; targetLanguage: string },
+) {
+  const [active] = await db
+    .select()
+    .from(dubJobs)
+    .where(
+      and(
+        eq(dubJobs.userId, userId),
+        eq(dubJobs.inputMediaPath, job.inputMediaPath),
+        eq(dubJobs.sourceLanguage, job.sourceLanguage),
+        eq(dubJobs.targetLanguage, job.targetLanguage),
+        inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
+        isNotNull(dubJobs.batchState), // as in the unique index: jobs from before the integration never run
+      ),
+    )
+    .limit(1);
+  return active;
+}
+
+/** Points the key at `jobId`, or returns the job a concurrent request already claimed it for. */
+async function claimIdempotencyKey(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  idemId: string,
+  jobId: string,
+  now: Date,
+) {
+  try {
+    await db.insert(idempotency).values({ id: idemId, userId, jobId, createdAt: now, updatedAt: now });
+  } catch {
+    const existing = await findIdempotentJob(db, userId, idemId);
+    if (existing) return existing;
+    throw ApiError.conflict("Idempotency key is being used by another request");
+  }
+  return undefined;
+}
+
+async function releaseIdempotencyKey(db: ReturnType<typeof createDb>, idemId: string, jobId: string) {
+  await db.delete(idempotency).where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, jobId)));
+}
+
+/**
+ * Inserts the job if it is within quota, or returns the identical active job that a concurrent request inserted
+ * first. The quota is part of the insert, so parallel requests can't all pass it.
+ */
+async function insertJob(
+  db: ReturnType<typeof createDb>,
+  userId: string,
+  body: z.infer<typeof createJobSchema>,
+  { id, idemId, now, withinQuota }: { id: string; idemId: string | null; now: Date; withinQuota: SQL | undefined },
+) {
+  // A request that lost its claim must not insert: another one may be creating this key's job.
+  const holdsClaim = idemId
+    ? sql`exists (select 1 from ${idempotency} where ${idempotency.id} = ${idemId} and ${idempotency.jobId} = ${id})`
+    : sql`true`;
+  let inserted: { id: string }[];
+  try {
+    inserted = await db.all<{ id: string }>(sql`
+      insert into ${dubJobs}
+        (id, user_id, project_name, source_language, target_language, status, input_media_path,
+         progress_percent, batch_state, batch_state_at, created_at, updated_at)
+      select ${id}, ${userId}, ${body.projectName}, ${body.sourceLanguage}, ${body.targetLanguage}, 'Queued',
+        ${body.inputMediaPath}, 0, 'submit', ${now.getTime()}, ${now.getTime()}, ${now.getTime()}
+      where (${withinQuota ?? sql`true`}) and ${holdsClaim}
+      on conflict do nothing
+      returning id
+    `);
+  } catch (err) {
+    // Never leave a claim pointing at a job that does not exist.
+    if (idemId) await releaseIdempotencyKey(db, idemId, id);
+    throw err;
+  }
+  if (inserted.length > 0) return undefined;
+
+  const active = await findActiveJob(db, userId, body);
+  if (idemId) {
+    if (active) {
+      await db
+        .update(idempotency)
+        .set({ jobId: active.id, updatedAt: now })
+        .where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, id)));
+    } else {
+      await releaseIdempotencyKey(db, idemId, id);
+    }
+  }
+  if (!active) {
+    await enforceAdmission(db, userId, now); // throws if it was the quota that stopped the insert
+    throw ApiError.conflict("The job could not be created. Please try again.");
+  }
+  return active;
+}
+
+/**
+ * Throws when the configured quotas or billing refuse a new job. Returns the quota condition the insert must
+ * still meet. No config row means no limits.
+ */
+async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string, now: Date) {
+  const [cfgRow] = await db
+    .select()
+    .from(appConfig)
+    .where(eq(appConfig.id, "global"))
+    .limit(1);
+  if (!cfgRow) return;
+  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const active = and(
+    eq(dubJobs.userId, userId),
+    inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
+    isNotNull(dubJobs.batchState), // jobs from before the Batch integration never run
+  );
+  const today = and(eq(dubJobs.userId, userId), gte(dubJobs.createdAt, dayStart));
+  const activeRows = await db.select({ count: sql<number>`count(*)` }).from(dubJobs).where(active);
+  const todayRows = await db.select({ count: sql<number>`count(*)` }).from(dubJobs).where(today);
+  let entitlement: { allowsJobs: boolean; plan: string } | undefined;
+  if (cfgRow.billingEnabled) {
+    const [ent] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.id, userId))
+      .limit(1);
+    if (ent) entitlement = { allowsJobs: ent.allowsJobs, plan: ent.plan };
+  }
+  const decision = admit({
+    // Invite-only accounts are created unverified and there is no verification flow,
+    // so passing the stored flag would refuse every user.
+    emailVerified: true,
+    active: Number(activeRows[0]?.count ?? 0),
+    createdToday: Number(todayRows[0]?.count ?? 0),
+    limits: { maxActive: cfgRow.maxActive, maxPerDay: cfgRow.maxPerDay },
+    billing: {
+      enabled: cfgRow.billingEnabled,
+      ...(entitlement ? { entitlement } : {}),
+    },
+  });
+  if (!decision.allow) {
+    throw new ApiError(403, "ADMISSION_DENIED", `Job not admitted: ${decision.reason}.`, {
+      reason: decision.reason,
+      ...(decision.plan ? { plan: decision.plan } : {}),
+    });
+  }
+  return sql`(select count(*) from ${dubJobs} where ${active}) < ${cfgRow.maxActive}
+    and (select count(*) from ${dubJobs} where ${today}) < ${cfgRow.maxPerDay}`;
 }
 
 /** For routes that work without new jobs being accepted, such as downloads. */
@@ -327,6 +507,15 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
 
   const pipeline = requireIntake(c.env, "no job was created");
 
+  // Idempotent submission: a reused key returns the original job unchanged.
+  const now = new Date();
+  let idemId: string | null = null;
+  if (body.idempotencyKey) {
+    idemId = createHash("sha256").update(`${user.id}\u0000${body.idempotencyKey}`).digest("hex");
+    const existing = await findIdempotentJob(db, user.id, idemId);
+    if (existing) return c.json(toDubJobDto(existing), 200);
+  }
+
   if (!isOwnedUploadPath(user.id, body.inputMediaPath)) {
     throw ApiError.badRequest("inputMediaPath is not an upload owned by this user");
   }
@@ -337,45 +526,24 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     throw ApiError.badRequest("inputMediaPath does not exist in media storage");
   }
 
-  const now = new Date();
-  const id = crypto.randomUUID();
-  const inserted = await db
-    .insert(dubJobs)
-    .values({
-      id,
-      userId: user.id,
-      projectName: body.projectName,
-      sourceLanguage: body.sourceLanguage,
-      targetLanguage: body.targetLanguage,
-      status: "Queued",
-      inputMediaPath: body.inputMediaPath,
-      progressPercent: 0,
-      batchState: "submit",
-      batchStateAt: now,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing()
-    .returning({ id: dubJobs.id });
-
-  if (inserted.length === 0) {
-    const [active] = await db
-      .select()
-      .from(dubJobs)
-      .where(
-        and(
-          eq(dubJobs.userId, user.id),
-          eq(dubJobs.inputMediaPath, body.inputMediaPath),
-          eq(dubJobs.sourceLanguage, body.sourceLanguage),
-          eq(dubJobs.targetLanguage, body.targetLanguage),
-          inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
-          isNotNull(dubJobs.batchState), // as in the unique index: jobs from before the integration never run
-        ),
-      )
-      .limit(1);
-    if (!active) throw ApiError.conflict("The same job has just ended. Please try again.");
-    return c.json(toDubJobDto(active), 200);
+  // A repeat of an active job costs nothing, so it is answered before any quota can refuse it.
+  const duplicate = await findActiveJob(db, user.id, body);
+  if (duplicate) {
+    // A concurrent request may have claimed the key for another job first.
+    const claimed = idemId && (await claimIdempotencyKey(db, user.id, idemId, duplicate.id, now));
+    return c.json(toDubJobDto(claimed || duplicate), 200);
   }
+
+  const withinQuota = await enforceAdmission(db, user.id, now);
+
+  const id = crypto.randomUUID();
+  if (idemId) {
+    const existing = await claimIdempotencyKey(db, user.id, idemId, id, now);
+    if (existing) return c.json(toDubJobDto(existing), 200);
+  }
+
+  const active = await insertJob(db, user.id, body, { id, idemId, now, withinQuota });
+  if (active) return c.json(toDubJobDto(active), 200);
 
   await pipeline.submit(id);
   const row = await loadOwnedJob(db, user.id, id);
@@ -409,7 +577,7 @@ dubs.delete("/:jobId", async (c) => {
   await loadOwnedJob(db, user.id, jobId);
 
   const now = new Date();
-  const cancelled = await db
+  const cancel = db
     .update(dubJobs)
     .set({
       status: "Cancelled",
@@ -426,6 +594,26 @@ dubs.delete("/:jobId", async (c) => {
       ),
     )
     .returning();
+  // The usage record is written in the same transaction: cancel makes the job terminal and no worker event follows.
+  const recordUsage = db
+    .insert(usageRecords)
+    .select(
+      db
+        .select({
+          id: dubJobs.id,
+          userId: dubJobs.userId,
+          source: dubJobs.sourceLanguage,
+          target: dubJobs.targetLanguage,
+          inputSeconds: sql<number | null>`null`.as("input_seconds"),
+          finalStatus: dubJobs.status,
+          createdAt: sql<Date>`${now.getTime()}`.as("created_at"),
+          updatedAt: sql<Date>`${now.getTime()}`.as("updated_at"),
+        })
+        .from(dubJobs)
+        .where(and(eq(dubJobs.id, jobId), eq(dubJobs.userId, user.id), eq(dubJobs.status, "Cancelled"))),
+    )
+    .onConflictDoNothing();
+  const [cancelled] = await db.batch([cancel, recordUsage]);
 
   const updated = cancelled[0];
   if (!updated) {
@@ -434,6 +622,7 @@ dubs.delete("/:jobId", async (c) => {
   }
 
   await DubPipeline.from(c.env)?.stop(updated);
+
   return c.json(toDubJobDto(updated));
 });
 

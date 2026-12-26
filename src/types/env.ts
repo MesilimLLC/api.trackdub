@@ -41,6 +41,11 @@ export interface Bindings {
   ADMIN_API_TOKEN: string;
   /** Optional — when absent, password-reset emails are logged but not sent. */
   RESEND_API_KEY?: string;
+  /** Optional billing (Stripe) configuration; routes report unavailable when absent. */
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  /** Comma-separated Stripe price IDs allowed for checkout. */
+  STRIPE_ALLOWED_PRICE_IDS?: string;
 
   // --- Injected at build/deploy time (optional) ---
   CF_VERSION_METADATA?: { id: string; tag?: string };

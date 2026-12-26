@@ -113,4 +113,131 @@ export const dubJobs = sqliteTable(
   ],
 );
 
-export const schema = { user, session, account, verification, dubJobs };
+/** Singleton app configuration (id = "global"). Absent row = quotas disabled. */
+export const appConfig = sqliteTable("app_config", {
+  id: text("id").primaryKey(),
+  signupMode: text("signup_mode").notNull().default("invite_only"),
+  billingEnabled: integer("billing_enabled", { mode: "boolean" }).notNull().default(false),
+  maxActive: integer("max_active").notNull().default(5),
+  maxPerDay: integer("max_per_day").notNull().default(20),
+  queuedMaxMs: integer("queued_max_ms").notNull().default(30 * 60 * 1000),
+  runningMaxMs: integer("running_max_ms").notNull().default(2 * 60 * 60 * 1000),
+  changedBy: text("changed_by").notNull().default("seed"),
+  changedAt: integer("changed_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** Invite-only signup invitations (ported from the portal Amplify backend). */
+export const invitations = sqliteTable(
+  "invitations",
+  {
+    id: text("id").primaryKey(),
+    emailNormalized: text("email_normalized").notNull(),
+    createdBy: text("created_by").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    usedAt: integer("used_at", { mode: "timestamp_ms" }),
+    revokedAt: integer("revoked_at", { mode: "timestamp_ms" }),
+  },
+  (table) => [index("invitations_email_idx").on(table.emailNormalized)],
+);
+
+/** Billing entitlement per user (one row per user; folded from Stripe events). */
+export const entitlements = sqliteTable("entitlements", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  plan: text("plan").notNull().default(""),
+  allowsJobs: integer("allows_jobs", { mode: "boolean" }).notNull().default(false),
+  periodEnd: integer("period_end", { mode: "timestamp_ms" }),
+  lastEventCreated: integer("last_event_created").notNull().default(0),
+  lastEventId: text("last_event_id").notNull().default(""),
+  subscriptionId: text("subscription_id").notNull().default(""),
+  status: text("status").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** One row per Stripe subscription; `entitlements` is derived from a user's rows. */
+export const subscriptionStates = sqliteTable(
+  "subscription_states",
+  {
+    subscriptionId: text("subscription_id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    plan: text("plan").notNull(),
+    allowsJobs: integer("allows_jobs", { mode: "boolean" }).notNull(),
+    periodEnd: integer("period_end", { mode: "timestamp_ms" }),
+    lastEventCreated: integer("last_event_created").notNull(),
+    lastEventId: text("last_event_id").notNull(),
+    status: text("status").notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("subscription_states_user_idx").on(table.userId)],
+);
+
+/** Stripe webhook idempotency: claimed -> done (lease-reclaimable while claimed). */
+export const stripeEvents = sqliteTable("stripe_events", {
+  id: text("id").primaryKey(),
+  processedAt: integer("processed_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status").notNull().default("claimed"),
+});
+
+/** Terminal job usage accounting (one row per job id). */
+export const usageRecords = sqliteTable("usage_records", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  source: text("source").notNull(),
+  target: text("target").notNull(),
+  inputSeconds: integer("input_seconds"),
+  finalStatus: text("final_status").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** Idempotent job creation: id = hash(userId + NUL + idempotency key). */
+export const idempotency = sqliteTable(
+  "idempotency",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    jobId: text("job_id").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("idempotency_user_idx").on(table.userId)],
+);
+
+/** Maps a user to their Stripe customer (one per user; customer id unique). */
+export const billingCustomers = sqliteTable(
+  "billing_customers",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => user.id, { onDelete: "cascade" }),
+    stripeCustomerId: text("stripe_customer_id").notNull().unique(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("billing_customers_stripe_idx").on(table.stripeCustomerId)],
+);
+
+export const schema = {
+  user,
+  session,
+  account,
+  verification,
+  dubJobs,
+  appConfig,
+  invitations,
+  entitlements,
+  subscriptionStates,
+  stripeEvents,
+  usageRecords,
+  idempotency,
+  billingCustomers,
+};

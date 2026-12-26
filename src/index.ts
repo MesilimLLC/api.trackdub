@@ -10,7 +10,9 @@ import { health } from "@/routes/health";
 import { version } from "@/routes/version";
 import { languages } from "@/routes/languages";
 import { admin } from "@/routes/admin";
+import { billing } from "@/routes/billing";
 import { dubs } from "@/routes/dubs";
+import { webhooks } from "@/routes/webhooks";
 import { batchEvents } from "@/routes/batch-events";
 import { DubPipeline } from "@/lib/dub-pipeline";
 import type { AppEnv, Bindings } from "@/types/env";
@@ -58,6 +60,8 @@ app.route("/api/health", health);
 app.route("/api/version", version);
 app.route("/api/languages", languages);
 app.route("/api/admin", admin);
+app.route("/api/billing", billing);
+app.route("/api/webhooks", webhooks);
 // Portal CreateJobPage posts to `/api/dubs/` (trailing slash). Keep the root
 // app strict (default) so health/auth/admin do not silently accept trailing
 // slashes; mount dubs at both paths and keep the dubs sub-app `strict: false`.
