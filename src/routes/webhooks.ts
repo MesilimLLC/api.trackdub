@@ -3,7 +3,7 @@ import { and, eq, lte, ne, sql } from "drizzle-orm";
 import { createDb } from "@/db/client";
 import { billingCustomers, entitlements, stripeEvents, subscriptionStates } from "@/db/schema";
 import { reduceEntitlement, verifyStripeSignature, type Entitlement } from "@/domain/billing";
-import { mapStripeEvent, SIGNATURE_TOLERANCE_SEC } from "@/domain/stripeWebhook";
+import { mapStripeEvent, SIGNATURE_TOLERANCE_SEC, type MappedEvent } from "@/domain/stripeWebhook";
 import { logger } from "@/lib/logger";
 import { StripeClient } from "@/lib/stripe";
 import type { AppEnv } from "@/types/env";
@@ -103,6 +103,16 @@ async function refreshEntitlement(db: Db, userId: string): Promise<void> {
   `);
 }
 
+/** Events don't arrive in order, and same-second ones can't be ordered at all, so this asks Stripe. */
+async function syncSubscription(db: Db, apiKey: string, userId: string, { event }: MappedEvent) {
+  const { id, created, subscriptionId } = event;
+  const object = await new StripeClient(apiKey).getSubscription(subscriptionId);
+  const current = mapStripeEvent({ id, created, type: "customer.subscription.updated", data: { object } });
+  if (!current) throw new Error("unreadable_subscription");
+  const state = reduceEntitlement(undefined, { ...current.event, plan: current.event.plan ?? "" });
+  await saveSubscription(db, userId, state);
+}
+
 /** Drops an unfinished claim so a redelivery of the event is processed. */
 async function releaseClaim(db: Db, eventId: string): Promise<void> {
   await db
@@ -154,13 +164,7 @@ webhooks.post("/stripe", async (c) => {
       await releaseClaim(db, eventId);
       return c.text("unknown_customer", 200);
     }
-    // Events don't arrive in order, and same-second ones can't be ordered at all, so ask Stripe.
-    const { created, subscriptionId } = mapped.event;
-    const object = await new StripeClient(apiKey).getSubscription(subscriptionId);
-    const current = mapStripeEvent({ id: eventId, created, type: "customer.subscription.updated", data: { object } });
-    if (!current) throw new Error("unreadable_subscription");
-    const state = reduceEntitlement(undefined, { ...current.event, plan: current.event.plan ?? "" });
-    await saveSubscription(db, customer.userId, state);
+    await syncSubscription(db, apiKey, customer.userId, mapped);
     // Also on a stale event, so a retry completes a refresh that failed.
     await refreshEntitlement(db, customer.userId);
     await db.update(stripeEvents).set({ status: "done" }).where(eq(stripeEvents.id, eventId));
