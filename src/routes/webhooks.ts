@@ -77,34 +77,29 @@ async function putIfNewer(db: Db, userId: string, next: Entitlement): Promise<bo
     status: next.status,
     updatedAt: now,
   };
-  const [existing] = await db
-    .select()
-    .from(entitlements)
-    .where(eq(entitlements.id, userId))
-    .limit(1);
-  if (!existing) {
-    await db
-      .insert(entitlements)
-      .values({ id: userId, createdAt: now, ...values })
-      .onConflictDoNothing();
-  }
-  const updated = await db
-    .update(entitlements)
-    .set(values)
-    .where(
-      and(
-        eq(entitlements.id, userId),
-        or(
-          lt(entitlements.lastEventCreated, next.lastEventCreated),
-          and(
-            eq(entitlements.lastEventCreated, next.lastEventCreated),
-            lt(entitlements.lastEventId, next.lastEventId),
-          ),
+  const written = await db
+    .insert(entitlements)
+    .values({ id: userId, createdAt: now, ...values })
+    .onConflictDoUpdate({
+      target: entitlements.id,
+      set: values,
+      setWhere: or(
+        lt(entitlements.lastEventCreated, next.lastEventCreated),
+        and(
+          eq(entitlements.lastEventCreated, next.lastEventCreated),
+          lt(entitlements.lastEventId, next.lastEventId),
         ),
       ),
-    )
+    })
     .returning();
-  return updated.length > 0;
+  return written.length > 0;
+}
+
+/** Drops an unfinished claim so a redelivery of the event is processed. */
+async function releaseClaim(db: Db, eventId: string): Promise<void> {
+  await db
+    .delete(stripeEvents)
+    .where(and(eq(stripeEvents.id, eventId), eq(stripeEvents.status, "claimed")));
 }
 
 webhooks.post("/stripe", async (c) => {
@@ -142,7 +137,12 @@ webhooks.post("/stripe", async (c) => {
       .from(billingCustomers)
       .where(eq(billingCustomers.stripeCustomerId, mapped.customerId))
       .limit(1);
-    if (!customer) throw new Error("unknown_customer");
+    if (!customer) {
+      // Redelivery can't fix a customer this database doesn't know, so acknowledge it.
+      logger.warn("stripe webhook unknown customer", { requestId: c.get("requestId"), eventId });
+      await releaseClaim(db, eventId);
+      return c.text("unknown_customer", 200);
+    }
     const [prevRow] = await db
       .select()
       .from(entitlements)
@@ -164,9 +164,7 @@ webhooks.post("/stripe", async (c) => {
       message: err instanceof Error ? err.message : "error",
     });
     try {
-      await db
-        .delete(stripeEvents)
-        .where(and(eq(stripeEvents.id, eventId), eq(stripeEvents.status, "claimed")));
+      await releaseClaim(db, eventId);
     } catch {
       logger.warn("stripe webhook release failed", {
         requestId: c.get("requestId"),

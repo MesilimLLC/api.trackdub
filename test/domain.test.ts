@@ -19,6 +19,56 @@ const NOW = new Date("2025-01-01T00:00:00Z");
 const DAY = 24 * 60 * 60 * 1000;
 
 describe("jobState", () => {
+  it("allows exactly these transitions", () => {
+    const statuses = ["uploading", "queued", "running", "cancel_requested", "canceled", "succeeded", "failed"] as const;
+    const events = [
+      "enqueued",
+      "enqueue_failed",
+      "worker_started",
+      "worker_succeeded",
+      "worker_failed",
+      "user_cancel",
+      "worker_stopped",
+      "deadline_exceeded",
+    ] as const;
+    const allowed: string[] = [];
+    for (const status of statuses) {
+      for (const failedByTimeout of [false, true]) {
+        for (const event of events) {
+          const r = applyEvent({ status, failedByTimeout }, event);
+          if (!r.ok) continue;
+          const from = failedByTimeout ? `${status}(timeout)` : status;
+          const to = r.next.failedByTimeout ? `${r.next.status}(timeout)` : r.next.status;
+          allowed.push(`${from} ${event} ${to}`);
+        }
+      }
+    }
+    const active = [
+      "uploading enqueued queued",
+      "uploading enqueue_failed failed",
+      "queued worker_started running",
+      "queued worker_failed failed",
+      "queued user_cancel canceled",
+      "queued deadline_exceeded failed(timeout)",
+      "running worker_succeeded succeeded",
+      "running worker_failed failed",
+      "running user_cancel cancel_requested",
+      "running deadline_exceeded failed(timeout)",
+      "cancel_requested worker_succeeded succeeded",
+      "cancel_requested worker_failed failed",
+      "cancel_requested worker_stopped canceled",
+      "cancel_requested deadline_exceeded failed(timeout)",
+    ];
+    const expected = [
+      ...active,
+      ...active.map((line) => line.replace(/^(\S+)/, "$1(timeout)")),
+      "failed(timeout) worker_succeeded succeeded",
+      "failed(timeout) worker_failed failed",
+      "failed(timeout) worker_stopped canceled",
+    ];
+    expect(allowed.sort()).toEqual(expected.sort());
+  });
+
   it("runs the normal lifecycle and treats terminals as terminal", () => {
     expect(applyEvent({ status: "queued", failedByTimeout: false }, "worker_started")).toEqual({
       ok: true,

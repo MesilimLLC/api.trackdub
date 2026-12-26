@@ -1,13 +1,12 @@
 import { env } from "cloudflare:test";
 import { createHmac } from "node:crypto";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import app from "@/index";
 import { createAuth } from "@/auth";
 import { provisionUser } from "@/auth/provision";
 import { createDb } from "@/db/client";
 import { appConfig, billingCustomers, entitlements, stripeEvents } from "@/db/schema";
-import { __setStripeFetchForTests } from "@/lib/stripe";
 import type { Bindings } from "@/types/env";
 
 const WEBHOOK_SECRET = "whsec_test_secret";
@@ -37,7 +36,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
-  __setStripeFetchForTests(undefined);
+  vi.unstubAllGlobals();
 });
 
 function sessionCookieFrom(res: Response): string | null {
@@ -186,11 +185,12 @@ describe("Stripe webhook", () => {
     expect(row?.allowsJobs).toBe(false);
   });
 
-  it("releases the claim and returns 500 for an unknown customer", async () => {
+  it("acknowledges an unknown customer without keeping the claim", async () => {
     const db = createDb(baseBindings.DB);
     const body = subEvent("evt_unknown", 1000, "active", "customer.subscription.updated", "cus_unknown");
     const res = await postWebhook(body);
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("unknown_customer");
     const [claim] = await db
       .select()
       .from(stripeEvents)
@@ -261,6 +261,21 @@ describe("billing checkout and portal", () => {
     expect(badPrice.status).toBe(400);
   });
 
+  it("reports checkout as unavailable when no price IDs are configured", async () => {
+    await setBillingEnabled(true);
+    const cookie = await signIn();
+    const res = await app.request(
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { ...jsonHeaders, Cookie: cookie },
+        body: JSON.stringify({ priceId: "price_ok" }),
+      },
+      { ...baseBindings, STRIPE_ALLOWED_PRICE_IDS: "" },
+    );
+    expect(res.status).toBe(503);
+  });
+
   it("creates checkout and portal sessions using the stored Stripe customer", async () => {
     await setBillingEnabled(true);
     const cookie = await signIn();
@@ -269,7 +284,7 @@ describe("billing checkout and portal", () => {
     await db.delete(billingCustomers).where(eq(billingCustomers.userId, userId));
 
     const calls: string[] = [];
-    __setStripeFetchForTests(async (input) => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       calls.push(url);
       if (url.endsWith("/v1/customers")) {

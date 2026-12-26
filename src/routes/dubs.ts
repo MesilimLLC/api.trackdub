@@ -165,6 +165,58 @@ async function releaseIdempotencyKey(db: ReturnType<typeof createDb>, idemId: st
   await db.delete(idempotency).where(and(eq(idempotency.id, idemId), eq(idempotency.jobId, jobId)));
 }
 
+/** Throws when the configured quotas or billing refuse a new job. No config row means no limits. */
+async function enforceAdmission(db: ReturnType<typeof createDb>, userId: string, now: Date) {
+  const [cfgRow] = await db
+    .select()
+    .from(appConfig)
+    .where(eq(appConfig.id, "global"))
+    .limit(1);
+  if (!cfgRow) return;
+  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const activeRows = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(dubJobs)
+    .where(
+      and(
+        eq(dubJobs.userId, userId),
+        inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
+        isNotNull(dubJobs.batchState), // jobs from before the Batch integration never run
+      ),
+    );
+  const todayRows = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(dubJobs)
+    .where(and(eq(dubJobs.userId, userId), gte(dubJobs.createdAt, dayStart)));
+  let entitlement: { allowsJobs: boolean; plan: string } | undefined;
+  if (cfgRow.billingEnabled) {
+    const [ent] = await db
+      .select()
+      .from(entitlements)
+      .where(eq(entitlements.id, userId))
+      .limit(1);
+    if (ent) entitlement = { allowsJobs: ent.allowsJobs, plan: ent.plan };
+  }
+  const decision = admit({
+    // Invite-only accounts are created unverified and there is no verification flow,
+    // so passing the stored flag would refuse every user.
+    emailVerified: true,
+    active: Number(activeRows[0]?.count ?? 0),
+    createdToday: Number(todayRows[0]?.count ?? 0),
+    limits: { maxActive: cfgRow.maxActive, maxPerDay: cfgRow.maxPerDay },
+    billing: {
+      enabled: cfgRow.billingEnabled,
+      ...(entitlement ? { entitlement } : {}),
+    },
+  });
+  if (!decision.allow) {
+    throw new ApiError(403, "ADMISSION_DENIED", `Job not admitted: ${decision.reason}.`, {
+      reason: decision.reason,
+      ...(decision.plan ? { plan: decision.plan } : {}),
+    });
+  }
+}
+
 /** For routes that work without new jobs being accepted, such as downloads. */
 function requirePipeline(env: AppEnv["Bindings"]): DubPipeline {
   const pipeline = DubPipeline.from(env);
@@ -425,54 +477,7 @@ dubs.post("/", validate("json", createJobSchema), async (c) => {
     return c.json(toDubJobDto(duplicate), 200);
   }
 
-  // Admission quotas apply when an app_config row ("global") is configured.
-  const [cfgRow] = await db
-    .select()
-    .from(appConfig)
-    .where(eq(appConfig.id, "global"))
-    .limit(1);
-  if (cfgRow) {
-    const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const activeRows = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(dubJobs)
-      .where(
-        and(
-          eq(dubJobs.userId, user.id),
-          inArray(dubJobs.status, [...CANCELLABLE_DUB_STATUSES]),
-          isNotNull(dubJobs.batchState), // jobs from before the Batch integration never run
-        ),
-      );
-    const todayRows = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(dubJobs)
-      .where(and(eq(dubJobs.userId, user.id), gte(dubJobs.createdAt, dayStart)));
-    let entitlement: { allowsJobs: boolean; plan: string } | undefined;
-    if (cfgRow.billingEnabled) {
-      const [ent] = await db
-        .select()
-        .from(entitlements)
-        .where(eq(entitlements.id, user.id))
-        .limit(1);
-      if (ent) entitlement = { allowsJobs: ent.allowsJobs, plan: ent.plan };
-    }
-    const decision = admit({
-      emailVerified: true,
-      active: Number(activeRows[0]?.count ?? 0),
-      createdToday: Number(todayRows[0]?.count ?? 0),
-      limits: { maxActive: cfgRow.maxActive, maxPerDay: cfgRow.maxPerDay },
-      billing: {
-        enabled: cfgRow.billingEnabled,
-        ...(entitlement ? { entitlement } : {}),
-      },
-    });
-    if (!decision.allow) {
-      throw new ApiError(403, "ADMISSION_DENIED", `Job not admitted: ${decision.reason}.`, {
-        reason: decision.reason,
-        ...(decision.plan ? { plan: decision.plan } : {}),
-      });
-    }
-  }
+  await enforceAdmission(db, user.id, now);
 
   const id = crypto.randomUUID();
   if (idemId) {

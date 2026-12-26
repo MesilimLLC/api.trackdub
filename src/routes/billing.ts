@@ -83,6 +83,9 @@ billing.post("/checkout", validate("json", checkoutSchema), async (c) => {
   const db = createDb(c.env.DB);
   const { stripe, allowedPriceIds, portalOrigin } = stripeDeps(c.env);
   await requireBillingEnabled(db);
+  if (allowedPriceIds.length === 0) {
+    throw ApiError.serviceUnavailable("Checkout prices are not configured");
+  }
   if (!checkoutPriceAllowed(priceId, allowedPriceIds)) {
     throw ApiError.badRequest("Price is not allowed");
   }

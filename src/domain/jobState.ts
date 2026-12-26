@@ -43,44 +43,42 @@ const to = (status: JobStatus, failedByTimeout = false): ApplyEventResult => ({
 
 const INVALID: ApplyEventResult = { ok: false, error: 'invalid_transition' };
 
+type Transitions = Partial<Record<JobEvent, JobStatus>>;
+
+/** `deadline_exceeded` is the only event that yields a timeout failure. */
+const TRANSITIONS: Partial<Record<JobStatus, Transitions>> = {
+  uploading: { enqueued: 'queued', enqueue_failed: 'failed' },
+  queued: {
+    worker_started: 'running',
+    user_cancel: 'canceled',
+    worker_failed: 'failed',
+    deadline_exceeded: 'failed',
+  },
+  running: {
+    worker_succeeded: 'succeeded',
+    worker_failed: 'failed',
+    user_cancel: 'cancel_requested',
+    deadline_exceeded: 'failed',
+  },
+  cancel_requested: {
+    worker_stopped: 'canceled',
+    worker_succeeded: 'succeeded',
+    worker_failed: 'failed',
+    deadline_exceeded: 'failed',
+  },
+};
+
 /** Worker events that a timed-out failed job still accepts, mapped to the status they apply. */
-const LATE_WORKER_STATUS: Partial<Record<JobEvent, JobStatus>> = {
+const LATE_WORKER_STATUS: Transitions = {
   worker_succeeded: 'succeeded',
   worker_failed: 'failed',
   worker_stopped: 'canceled',
 };
 
 export function applyEvent(s: JobState, e: JobEvent): ApplyEventResult {
-  switch (s.status) {
-    case 'uploading':
-      if (e === 'enqueued') return to('queued');
-      if (e === 'enqueue_failed') return to('failed');
-      return INVALID;
-    case 'queued':
-      if (e === 'worker_started') return to('running');
-      if (e === 'user_cancel') return to('canceled');
-      if (e === 'worker_failed') return to('failed');
-      if (e === 'deadline_exceeded') return to('failed', true);
-      return INVALID;
-    case 'running':
-      if (e === 'worker_succeeded') return to('succeeded');
-      if (e === 'worker_failed') return to('failed');
-      if (e === 'user_cancel') return to('cancel_requested');
-      if (e === 'deadline_exceeded') return to('failed', true);
-      return INVALID;
-    case 'cancel_requested':
-      if (e === 'worker_stopped') return to('canceled');
-      if (e === 'worker_succeeded') return to('succeeded');
-      if (e === 'worker_failed') return to('failed');
-      if (e === 'deadline_exceeded') return to('failed', true);
-      return INVALID;
-    case 'failed': {
-      const late = s.failedByTimeout ? LATE_WORKER_STATUS[e] : undefined;
-      return late ? to(late) : INVALID;
-    }
-    default:
-      return INVALID;
-  }
+  const timedOut = s.status === 'failed' && s.failedByTimeout;
+  const next = (timedOut ? LATE_WORKER_STATUS : TRANSITIONS[s.status])?.[e];
+  return next ? to(next, e === 'deadline_exceeded') : INVALID;
 }
 
 export function evaluateDeadline(

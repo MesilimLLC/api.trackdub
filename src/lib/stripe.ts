@@ -25,13 +25,6 @@ export interface StripePortalInput {
 
 type FetchLike = typeof fetch;
 
-let fetchOverride: FetchLike | undefined;
-
-/** Test seam: override outbound Stripe requests without touching global fetch. */
-export function __setStripeFetchForTests(fetchImpl?: FetchLike): void {
-  fetchOverride = fetchImpl;
-}
-
 export class StripeClient {
   constructor(
     private readonly secretKey: string,
@@ -48,7 +41,7 @@ export class StripeClient {
       "Content-Type": "application/x-www-form-urlencoded",
     };
     if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
-    const doFetch = this.fetchImpl ?? fetchOverride ?? fetch;
+    const doFetch = this.fetchImpl ?? fetch;
     const res = await doFetch(`https://api.stripe.com${path}`, {
       method: "POST",
       headers,
