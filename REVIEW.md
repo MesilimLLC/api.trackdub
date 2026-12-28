@@ -5,19 +5,19 @@ Use this file when reviewing pull requests in the Trackdub API Worker
 
 This is a reviewer checklist, not an authoring guide. For stack and local
 commands, see `README.md`. For auth topology and request lifecycle, see
-`docs/ARCHITECTURE.md`. For agent Linear sync, see `AGENTS.md`.
+`docs/ARCHITECTURE.md`. For repository-specific agent guidance, see `AGENTS.md`.
 
 This repo owns authentication, authorization, and API routing on Cloudflare
 Workers (Hono + Better Auth + D1 + Drizzle). The portal
 (`portal.trackdub.com`) is a browser-only SPA. Backend logic does not belong
 in the portal.
 
-## Automated review (Bugbot)
+## Automated review
 
-If Cursor Bugbot (or similar) is configured for this repository, it should follow
-this checklist. Human reviewers still own the final merge bar.
+Automated review tools configured for this repository should follow this
+checklist. Human reviewers still own the final merge bar.
 
-Bugbot should surface the same blocking issues as
+Automated reviewers should surface the same blocking issues as
 [Automatic review stops](#automatic-review-stops) below (auth boundary leaks,
 secret leakage, CORS/credentials mistakes, fake readiness).
 
@@ -102,8 +102,8 @@ Treat these as request-changes items, not suggestions.
 ### 6. Tests
 
 - [ ] Tests were added or updated under `test/` (Vitest / workerd pool).
-- [ ] The commands run are listed exactly in the PR (`npm test`,
-      `npm run typecheck`, etc.).
+- [ ] The commands run are listed exactly in the PR (`bun run test`,
+      `bun run test:activation`, `bun run typecheck`, etc.).
 - [ ] Skipped tests are named and justified.
 - [ ] Auth, CORS, middleware, and error-path changes include covering tests
       where practical.
