@@ -7,7 +7,7 @@ This repository uses [opencode-review-threads](https://github.com/tonythethompso
 | File | Trigger | Purpose |
 |---|---|---|
 | `.github/workflows/opencode-review.yml` | `pull_request` (opened, reopened, synchronize, ready_for_review) | Posts one structured GitHub review per run: a short summary body plus inline, individually resolvable review threads, authored by `opencode-agent[bot]` |
-| `.github/workflows/opencode.yml` | PR conversation or review comments containing `/oc` / `/opencode`; `workflow_dispatch` with `prompt` | On-demand OpenCode agent. `/oc fix ...` prompts can edit code and push commits to the PR branch; `/oc autopilot` runs a merge-readiness pass (conflicts, unresolved threads, failing CI) |
+| `.github/workflows/opencode.yml` | Trusted inline PR review comments containing `/oc` / `/opencode`; `workflow_dispatch` with `prompt` | On-demand OpenCode agent. `/oc fix ...` prompts can edit code and push commits to the PR branch; `/oc autopilot` runs a merge-readiness pass (conflicts, unresolved threads, failing CI) |
 
 ## Gates
 
@@ -16,7 +16,7 @@ This repository uses [opencode-review-threads](https://github.com/tonythethompso
 
 ## Incremental reviews
 
-After a submitted review, subsequent pushes diff only commits since that review, so unchanged findings are not re-raised. Comment `/oc pr-review` for a fresh full pass.
+After a submitted review, subsequent pushes diff only commits since that review, so unchanged findings are not re-raised. For a fresh full pass, run `workflow_dispatch` with a prompt requesting a full review of the selected branch.
 
 ## Secrets
 

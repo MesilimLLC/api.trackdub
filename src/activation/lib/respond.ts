@@ -32,7 +32,7 @@ export function activationError(
   status: ContentfulStatusCode,
   extra?: Record<string, unknown>,
 ): Response {
-  return c.json({ error: code, ...(extra ?? {}) }, status);
+  return c.json({ error: code, ...extra }, status);
 }
 
 /** A 64-char lowercase hex SHA-256, as produced by `HardwareFingerprintProvider`. */

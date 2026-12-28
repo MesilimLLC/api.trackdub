@@ -3,29 +3,28 @@ name: Kiro Reviewer
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
-  issue_comment:
-    types: [created]
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Same-repository pull request number to review
+        required: true
+        type: number
 
 permissions: {}
 
 jobs:
   review:
-    # Same-repository PRs only (forks never receive the API key), plus
-    # "/kiro-review" comments from trusted users (re-checked in the
-    # "Resolve PR" step). "edited" only counts when the base branch changed.
-    # Dependabot PRs never receive repository secrets, so they are skipped.
+    # Automatic reviews and manual dispatch both target same-repository PRs;
+    # manual dispatch resolves and checks the selected PR before checkout.
+    # "edited" only counts when the base branch changed. Dependabot PRs never
+    # receive repository secrets, so they are skipped.
     if: >-
       github.actor != 'dependabot[bot]' &&
       ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
        (github.event.action != 'edited' || github.event.changes.base.ref != null)) ||
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-       (github.event.comment.body == '/kiro-review' ||
-        startsWith(github.event.comment.body, '/kiro-review ') ||
-        startsWith(github.event.comment.body, fromJSON('"/kiro-review\n"')) ||
-        startsWith(github.event.comment.body, fromJSON('"/kiro-review\r"')))))
+      github.event_name == 'workflow_dispatch')
     concurrency:
-      group: kiro-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: kiro-review-${{ github.event.pull_request.number || inputs.pull_request_number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -37,15 +36,19 @@ jobs:
     env:
       KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
     steps:
-      - name: Resolve PR
+      - name: Resolve dispatched PR
         id: pr
-        if: env.KIRO_API_KEY != '' && github.event_name == 'issue_comment'
+        if: env.KIRO_API_KEY != '' && github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Pull request number must be a positive integer."
+            exit 1
+          fi
           info=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid,isCrossRepository)
           sha=$(jq -r '.headRefOid' <<<"$info")
           cross=$(jq -r '.isCrossRepository' <<<"$info")
@@ -78,7 +81,7 @@ jobs:
         if: steps.kiro-review.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          PR_NUMBER: ${{ inputs.pull_request_number || github.event.pull_request.number }}
           RESULT: ${{ steps.kiro-review.outputs.result }}
           BLOCKING: ${{ steps.kiro-review.outputs.blocking }}
           SERVICE_DIFF_LIMIT: "200000"
