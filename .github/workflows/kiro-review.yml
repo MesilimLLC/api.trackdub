@@ -66,3 +66,6 @@ jobs:
         if: env.KIRO_API_KEY != '' && steps.pr.outputs.same_repo != 'false'
         with:
           kiro-api-key: ${{ env.KIRO_API_KEY }}
+          # Oversized PRs (over 50 files, 8,000 lines or 1 MB of diff) are not
+          # reviewed; warn instead of failing the check.
+          fail-on-skipped: false
