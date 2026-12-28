@@ -103,6 +103,7 @@ custom-rules:
       states for dubs and jobs. Flag code or responses that report one as
       another, including success returned before a job or webhook outcome is
       known.
+    blocking: true
     file-patterns: ['src/domain/**/*.ts', 'src/lib/dubs.ts', 'src/lib/dub-pipeline.ts', 'src/routes/dubs.ts', 'src/routes/batch-events.ts', 'src/routes/billing.ts']
 
   - id: tests-cover-auth-changes
