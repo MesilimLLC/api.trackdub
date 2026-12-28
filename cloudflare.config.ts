@@ -17,6 +17,20 @@ import { bindings, defineConfig, defineWorker, triggers } from "cf/config";
  */
 
 const accountId = "21cac5947e11018d571c18792118b8b0";
+// NVIDIA restricted acquisition (POST /nvidia/authorize). Public identifiers
+// only: the signer app's client secret lives solely in Secrets Store and is
+// never written in this file. Declaring the binding does not create or deploy
+// the secret; it is provisioned out of band (docs/ACTIVATION-CONTRACT.md).
+const nvidiaAcquisitionEnv = {
+	AZURE_TENANT_ID: bindings.text("95f4ac08-65b5-49f3-97b3-b742184acaac"),
+	AZURE_NVIDIA_SAS_SIGNER_CLIENT_ID: bindings.text("f12c8096-5577-4010-84f2-cfcd1f474bcb"),
+	AZURE_STORAGE_ACCOUNT: bindings.text("sttd242dkfedvehtze"),
+	AZURE_NVIDIA_CONTAINER: bindings.text("nvidia-restricted"),
+	AZURE_NVIDIA_SAS_SIGNER_CLIENT_SECRET: bindings.secretsStoreSecret({
+		storeId: "2465693561de4b36a543e6a34b89ba42",
+		secretName: "AZURE_NVIDIA_SAS_SIGNER_CLIENT_SECRET",
+	}),
+};
 
 const portalWorker = defineWorker({
 	name: "trackdub-api",
@@ -80,6 +94,7 @@ const activationWorker = defineWorker({
 		}),
 		SIGNING_KEY: bindings.secret(),
 		ADMIN_API_TOKEN: bindings.secret(),
+		...nvidiaAcquisitionEnv,
 	},
 });
 
@@ -109,6 +124,7 @@ const activationStagingWorker = defineWorker({
 		}),
 		SIGNING_KEY: bindings.secret(),
 		ADMIN_API_TOKEN: bindings.secret(),
+		...nvidiaAcquisitionEnv,
 	},
 });
 
@@ -132,6 +148,7 @@ const activationLocalWorker = defineWorker({
 		}),
 		SIGNING_KEY: bindings.secret(),
 		ADMIN_API_TOKEN: bindings.secret(),
+		...nvidiaAcquisitionEnv,
 	},
 });
 

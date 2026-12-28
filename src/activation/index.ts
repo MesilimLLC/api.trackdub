@@ -4,6 +4,7 @@ import { activate } from "@/activation/routes/activate";
 import { reactivate } from "@/activation/routes/reactivate";
 import { deactivate } from "@/activation/routes/deactivate";
 import { status } from "@/activation/routes/status";
+import { nvidia } from "@/activation/routes/nvidia";
 import { admin } from "@/activation/routes/admin";
 import type { ActivationEnv } from "@/activation/types";
 
@@ -27,6 +28,7 @@ app.route("/reactivate", reactivate);
 app.route("/deactivate", deactivate);
 app.route("/status", status);
 app.route("/admin", admin);
+app.route("/nvidia", nvidia);
 
 app.notFound((c) => c.json({ error: "not_found" }, 404));
 app.onError(onError);

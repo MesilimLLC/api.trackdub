@@ -24,6 +24,14 @@ export type ActivationErrorCode =
   | "key_revoked"
   | "max_activations"
   | "activation_not_found"
+  | "invalid_artifact"
+  | "license_not_paid"
+  | "device_not_activated"
+  | "feature_not_enabled"
+  | "artifact_not_found"
+  | "artifact_disabled"
+  | "artifact_restricted"
+  | "signing_unavailable"
   | "server_error";
 
 export function activationError(

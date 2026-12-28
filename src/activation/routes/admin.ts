@@ -3,6 +3,8 @@ import { z } from "zod";
 import { requireActivationAdminToken } from "@/activation/lib/authorize";
 import { validateFor } from "@/middleware/validate";
 import { hashLicenseKey, generateLicenseKey } from "@/activation/lib/license-key";
+import { LICENSE_FEATURES } from "@/activation/lib/features";
+import { ApiError } from "@/lib/errors";
 import type { ActivationEnv } from "@/activation/types";
 
 const validate = validateFor<ActivationEnv>();
@@ -71,3 +73,54 @@ admin.post(
     return c.json({ licenseKey, licenseId }, 201);
   },
 );
+
+const featureParamSchema = z.object({ feature: z.enum(LICENSE_FEATURES) });
+const featureBodySchema = z.object({ note: z.string().max(500).optional() }).optional();
+
+async function licenseExists(db: D1Database, licenseId: string): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS present FROM licenses WHERE id = ?").bind(licenseId).first();
+  return row !== null;
+}
+
+/**
+ * Grant a server-side feature to a license. Idempotent: granting an already
+ * granted feature leaves the existing row (and its `enabled_at`) untouched.
+ * Features never change seat accounting.
+ */
+admin.put("/licenses/:id/features/:feature", requireActivationAdminToken, async (c) => {
+  const feature = featureParamSchema.safeParse({ feature: c.req.param("feature") });
+  if (!feature.success) throw ApiError.badRequest("Unknown feature");
+  const rawBody = await c.req.text();
+  let note: string | undefined;
+  if (rawBody.trim().length > 0) {
+    let json: unknown;
+    try {
+      json = JSON.parse(rawBody);
+    } catch {
+      throw ApiError.badRequest("Request body must be valid JSON");
+    }
+    const parsed = featureBodySchema.safeParse(json);
+    if (!parsed.success) throw ApiError.badRequest("Invalid body");
+    note = parsed.data?.note;
+  }
+  const licenseId = c.req.param("id");
+  if (!(await licenseExists(c.env.DB, licenseId))) throw ApiError.notFound("License not found");
+  await c.env.DB.prepare(
+    `INSERT INTO license_features (license_id, feature, note) VALUES (?, ?, ?)
+     ON CONFLICT (license_id, feature) DO NOTHING`,
+  )
+    .bind(licenseId, feature.data.feature, note ?? null)
+    .run();
+  return c.json({ licenseId, feature: feature.data.feature, enabled: true }, 200);
+});
+
+admin.delete("/licenses/:id/features/:feature", requireActivationAdminToken, async (c) => {
+  const feature = featureParamSchema.safeParse({ feature: c.req.param("feature") });
+  if (!feature.success) throw ApiError.badRequest("Unknown feature");
+  const licenseId = c.req.param("id");
+  if (!(await licenseExists(c.env.DB, licenseId))) throw ApiError.notFound("License not found");
+  await c.env.DB.prepare("DELETE FROM license_features WHERE license_id = ? AND feature = ?")
+    .bind(licenseId, feature.data.feature)
+    .run();
+  return c.json({ licenseId, feature: feature.data.feature, enabled: false }, 200);
+});
