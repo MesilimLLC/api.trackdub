@@ -10,7 +10,11 @@ import {
   type AzureSigningConfig,
   type UserDelegationKey,
 } from "@/activation/lib/azure-sas";
-import { SigningUnavailableError, __resetAzureTokenCache } from "@/activation/lib/azure-token";
+import {
+  SigningUnavailableError,
+  __resetAzureTokenCache,
+  getStorageAccessToken,
+} from "@/activation/lib/azure-token";
 import { FAKE_CLIENT_SECRET, FAKE_KEY_VALUE, createFakeAzure } from "./azure-fake";
 
 const config: AzureSigningConfig = {
@@ -169,6 +173,13 @@ describe("user delegation SAS signing", () => {
     expect(fake.tokenCalls).toHaveLength(1);
   });
 
+  it("shares one Entra token request between concurrent callers", async () => {
+    const fake = createFakeAzure({ tokenDelayMs: 20 });
+    vi.stubGlobal("fetch", fake.fetch);
+    await Promise.all([1, 2, 3, 4].map(() => getStorageAccessToken(config)));
+    expect(fake.tokenCalls).toHaveLength(1);
+  });
+
   it("maps an Entra failure to SigningUnavailableError without leaking the response body or secret", async () => {
     const fake = createFakeAzure({ tokenStatus: 401 });
     vi.stubGlobal("fetch", fake.fetch);
@@ -184,6 +195,23 @@ describe("user delegation SAS signing", () => {
     expect(() => parseUserDelegationKey("<UserDelegationKey></UserDelegationKey>")).toThrow(
       SigningUnavailableError,
     );
+  });
+
+  it("does not cache a delegation key with malformed key material", async () => {
+    const malformed = createFakeAzure({ keyValue: "not-base64!" });
+    vi.stubGlobal("fetch", malformed.fetch);
+    await expect(signBlobUrls(config, [blob])).rejects.toBeInstanceOf(SigningUnavailableError);
+
+    const fake = createFakeAzure();
+    vi.stubGlobal("fetch", fake.fetch);
+    await expect(signBlobUrls(config, [blob])).resolves.toBeDefined();
+    expect(fake.keyCalls).toHaveLength(1);
+  });
+
+  it("maps an Azure response body stream failure to SigningUnavailableError", async () => {
+    const fake = createFakeAzure({ keyBodyError: true });
+    vi.stubGlobal("fetch", fake.fetch);
+    await expect(signBlobUrls(config, [blob])).rejects.toBeInstanceOf(SigningUnavailableError);
   });
 
   it("never logs the client secret", async () => {

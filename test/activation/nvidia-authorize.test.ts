@@ -317,6 +317,26 @@ describe("POST /nvidia/authorize: denials", () => {
     expect(await res.json()).toEqual({ error: "signing_unavailable" });
   });
 
+  it("returns signing_unavailable with Retry-After when Entra returns JSON null", async () => {
+    fake = createFakeAzure({ tokenPayload: null });
+    vi.stubGlobal("fetch", fake.fetch);
+    const s = await entitled(["nvidia_studio_voice"]);
+    const res = await authorize({ key: s.key, fingerprint: s.fp, artifact_id: "test-voice-enabled" });
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("30");
+    expect(await res.json()).toEqual({ error: "signing_unavailable" });
+  });
+
+  it("returns signing_unavailable with Retry-After when Azure's key response body fails", async () => {
+    fake = createFakeAzure({ keyBodyError: true });
+    vi.stubGlobal("fetch", fake.fetch);
+    const s = await entitled(["nvidia_studio_voice"]);
+    const res = await authorize({ key: s.key, fingerprint: s.fp, artifact_id: "test-voice-enabled" });
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("30");
+    expect(await res.json()).toEqual({ error: "signing_unavailable" });
+  });
+
   it("returns signing_unavailable when the secret binding is missing, empty or failing", async () => {
     const s = await entitled(["nvidia_studio_voice"]);
     const body = { key: s.key, fingerprint: s.fp, artifact_id: "test-voice-enabled" };

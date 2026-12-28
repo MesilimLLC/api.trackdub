@@ -55,6 +55,27 @@ contract, it's what already ships:
 `fingerprint` is a 64-char lowercase hex SHA-256, produced by
 `Trackdub/src/Trackdub.Licensing/HardwareFingerprintProvider.cs`.
 
+## NVIDIA restricted acquisition
+
+`POST /nvidia/authorize` only signs artifacts in the server-side catalog. The
+request must use an active paid license, an already active device, and the
+required feature grants. Authorization never creates or consumes an activation.
+Catalog entries remain unavailable until their status and redistribution
+permissions are explicitly approved.
+
+The endpoint returns a flat `{error: string}` response on failure:
+
+- `invalid_key` or `invalid_fingerprint` or `invalid_artifact`: 400.
+- `key_revoked`, `license_not_paid`, `device_not_activated`,
+  `feature_not_enabled`, `artifact_disabled`, or `artifact_restricted`: 403.
+- `artifact_not_found`: 404.
+- `signing_unavailable`: 503 with `Retry-After: 30` (seconds). Retry after the
+  indicated delay; signing can be unavailable while Azure credentials or
+  services recover.
+
+Successful responses contain one read-only, short-lived Azure Blob SAS URL per
+published artifact part. Clients download the bytes directly from Blob Storage.
+
 **Error envelope is flat** — `{"error": "max_activations", "max": 2}` — not
 the portal's `{error:{code,message,requestId}}`. This is deliberate: the
 shipped desktop client parses the flat shape, and changing it would only help

@@ -86,6 +86,9 @@ export function parseUserDelegationKey(xml: string): UserDelegationKey {
   ) {
     throw new SigningUnavailableError("User delegation key response was malformed");
   }
+  if (!hasValidDelegationKeyMaterial(value)) {
+    throw new SigningUnavailableError("User delegation key response was malformed");
+  }
   return { signedOid, signedTid, signedStart, signedExpiry, signedService, signedVersion, value };
 }
 
@@ -119,7 +122,13 @@ async function fetchUserDelegationKey(
   if (!response.ok) {
     throw new SigningUnavailableError(`User delegation key request returned ${response.status}`);
   }
-  return parseUserDelegationKey(await response.text());
+  let xml: string;
+  try {
+    xml = await response.text();
+  } catch {
+    throw new SigningUnavailableError("User delegation key response could not be read");
+  }
+  return parseUserDelegationKey(xml);
 }
 
 /** Returns a cached user delegation key, fetching one (once, shared) when needed. */
@@ -202,6 +211,15 @@ function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary);
+}
+
+function hasValidDelegationKeyMaterial(value: string): boolean {
+  try {
+    const bytes = base64ToBytes(value);
+    return bytes.byteLength === 32 && bytesToBase64(bytes) === value;
+  } catch {
+    return false;
+  }
 }
 
 export async function signStringToSign(stringToSign: string, keyValueBase64: string): Promise<string> {

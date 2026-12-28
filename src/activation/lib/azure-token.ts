@@ -34,10 +34,12 @@ interface CachedToken {
 }
 
 const tokenCache = new Map<string, CachedToken>();
+const tokenInFlight = new Map<string, Promise<string>>();
 
 /** Test helper: clears cached access tokens. */
 export function __resetAzureTokenCache(): void {
   tokenCache.clear();
+  tokenInFlight.clear();
 }
 
 export async function getStorageAccessToken(
@@ -48,6 +50,21 @@ export async function getStorageAccessToken(
   const cached = tokenCache.get(cacheKey);
   if (cached && clock.now() < cached.refreshAt) return cached.value;
 
+  const pending = tokenInFlight.get(cacheKey);
+  if (pending) return pending;
+
+  const request = fetchStorageAccessToken(config, clock, cacheKey).finally(() => {
+    tokenInFlight.delete(cacheKey);
+  });
+  tokenInFlight.set(cacheKey, request);
+  return request;
+}
+
+async function fetchStorageAccessToken(
+  config: AzureTokenConfig,
+  clock: AzureClock,
+  cacheKey: string,
+): Promise<string> {
   let response: Response;
   try {
     response = await fetch(
@@ -69,14 +86,18 @@ export async function getStorageAccessToken(
   if (!response.ok) {
     throw new SigningUnavailableError(`Entra token request returned ${response.status}`);
   }
-  let payload: { access_token?: unknown; expires_in?: unknown };
+  let payload: unknown;
   try {
-    payload = (await response.json()) as typeof payload;
+    payload = await response.json();
   } catch {
     throw new SigningUnavailableError("Entra token response was not JSON");
   }
-  const token = payload.access_token;
-  const expiresIn = Number(payload.expires_in);
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new SigningUnavailableError("Entra token response was malformed");
+  }
+  const tokenPayload = payload as { access_token?: unknown; expires_in?: unknown };
+  const token = tokenPayload.access_token;
+  const expiresIn = Number(tokenPayload.expires_in);
   if (typeof token !== "string" || token.length === 0 || !Number.isFinite(expiresIn)) {
     throw new SigningUnavailableError("Entra token response was malformed");
   }
