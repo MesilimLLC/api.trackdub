@@ -23,7 +23,7 @@ jobs:
        (github.event.comment.body == '/kiro-review' ||
         startsWith(github.event.comment.body, '/kiro-review ') ||
         startsWith(github.event.comment.body, fromJSON('"/kiro-review\n"')) ||
-        startsWith(github.event.comment.body, fromJSON('"/kiro-review\r"'))))
+        startsWith(github.event.comment.body, fromJSON('"/kiro-review\r"')))))
     concurrency:
       group: kiro-review-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
