@@ -6,55 +6,63 @@ on:
   issue_comment:
     types: [created]
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
-  statuses: write
+permissions: {}
 
 jobs:
   review:
     # Same-repository PRs only (forks never receive the API key), plus
     # "/kiro-review" comments from trusted users (re-checked in the
     # "Resolve PR" step). "edited" only counts when the base branch changed.
+    # Dependabot PRs never receive repository secrets, so they are skipped.
     if: >-
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
        (github.event.action != 'edited' || github.event.changes.base.ref != null)) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-       startsWith(github.event.comment.body, '/kiro-review'))
+       (github.event.comment.body == '/kiro-review' ||
+        startsWith(github.event.comment.body, '/kiro-review ') ||
+        startsWith(github.event.comment.body, fromJSON('"/kiro-review\n"')) ||
+        startsWith(github.event.comment.body, fromJSON('"/kiro-review\r"'))))
     concurrency:
       group: kiro-review-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+    env:
+      KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
     steps:
       - name: Resolve PR
         id: pr
-        if: github.event_name == 'issue_comment'
+        if: env.KIRO_API_KEY != '' && github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          info=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid,headRepository)
+          info=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid,isCrossRepository)
           sha=$(jq -r '.headRefOid' <<<"$info")
-          head_repo=$(jq -r '.headRepository.nameWithOwner // ""' <<<"$info")
-          if [ "$head_repo" != "$REPO" ]; then
-            echo "::notice::PR head is from '$head_repo', not $REPO; skipping review."
+          cross=$(jq -r '.isCrossRepository' <<<"$info")
+          if [ "$cross" != "false" ]; then
+            echo "::notice::PR head is from a fork (isCrossRepository=$cross); skipping review."
             echo "same_repo=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "same_repo=true" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.pr.outputs.same_repo != 'false'
+        if: env.KIRO_API_KEY != '' && steps.pr.outputs.same_repo != 'false'
         with:
           ref: ${{ steps.pr.outputs.sha || github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: kirodotdev/kiro-reviewer-action@a8e5d5bfca9ce2bcbb1daf88266db9a488ab4a67 # v0.0.2
-        if: steps.pr.outputs.same_repo != 'false'
+        if: env.KIRO_API_KEY != '' && steps.pr.outputs.same_repo != 'false'
         with:
-          kiro-api-key: ${{ secrets.KIRO_API_KEY }}
+          kiro-api-key: ${{ env.KIRO_API_KEY }}
