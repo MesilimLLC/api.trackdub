@@ -93,3 +93,39 @@ export function loadActivationConfig(env: ActivationBindings): ActivationConfig 
 export function __resetActivationConfigCache(): void {
   cached = null;
 }
+
+const azureSigningSchema = z.object({
+  AZURE_TENANT_ID: z.string().uuid("AZURE_TENANT_ID must be a GUID"),
+  AZURE_NVIDIA_SAS_SIGNER_CLIENT_ID: z.string().uuid("AZURE_NVIDIA_SAS_SIGNER_CLIENT_ID must be a GUID"),
+  AZURE_STORAGE_ACCOUNT: z
+    .string()
+    .regex(/^[a-z0-9]{3,24}$/, "AZURE_STORAGE_ACCOUNT must be a storage account name"),
+  AZURE_NVIDIA_CONTAINER: z
+    .string()
+    .regex(/^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$/, "AZURE_NVIDIA_CONTAINER must be a container name"),
+});
+
+export interface AzureSigningSettings {
+  tenantId: string;
+  clientId: string;
+  account: string;
+  container: string;
+}
+
+/**
+ * Validates the public Azure vars used by `/nvidia/authorize`. Kept out of
+ * `loadActivationConfig` so a missing or malformed Azure var only disables
+ * that route; activation, status and admin keep booting. Returns null when
+ * invalid. The client secret is deliberately not part of this: it is read from
+ * the Secrets Store binding at signing time.
+ */
+export function loadAzureSigningSettings(env: ActivationBindings): AzureSigningSettings | null {
+  const parsed = azureSigningSchema.safeParse(env);
+  if (!parsed.success) return null;
+  return {
+    tenantId: parsed.data.AZURE_TENANT_ID,
+    clientId: parsed.data.AZURE_NVIDIA_SAS_SIGNER_CLIENT_ID,
+    account: parsed.data.AZURE_STORAGE_ACCOUNT,
+    container: parsed.data.AZURE_NVIDIA_CONTAINER,
+  };
+}

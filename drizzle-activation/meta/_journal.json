@@ -8,6 +8,13 @@
       "when": 1785506713948,
       "tag": "0000_activation_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798435862185,
+      "tag": "0001_license_features",
+      "breakpoints": true
     }
   ]
 }

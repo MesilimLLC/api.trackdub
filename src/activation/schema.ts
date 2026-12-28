@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { sqliteTable, text, integer, uniqueIndex, index } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, uniqueIndex, index, primaryKey } from "drizzle-orm/sqlite-core";
 
 /**
  * D1 schema for the activation Worker. Ported from the archived reference
@@ -48,4 +48,25 @@ export const activations = sqliteTable(
     // many historical `released` rows degrades to a scan.
     index("activations_license_status_idx").on(table.licenseId, table.status),
   ],
+);
+
+/**
+ * Server-side feature grants per license (e.g. `nvidia_lipsync`). A row means
+ * the feature is enabled for that license; rows are granted and revoked by an
+ * operator through `PUT|DELETE /admin/licenses/:id/features/:feature`. Grants
+ * never affect seat accounting.
+ */
+export const licenseFeatures = sqliteTable(
+  "license_features",
+  {
+    licenseId: text("license_id")
+      .notNull()
+      .references(() => licenses.id),
+    feature: text("feature").notNull(),
+    enabledAt: text("enabled_at")
+      .notNull()
+      .default(sql`(datetime('now'))`),
+    note: text("note"),
+  },
+  (table) => [primaryKey({ columns: [table.licenseId, table.feature] })],
 );

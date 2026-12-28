@@ -31,6 +31,21 @@ export interface ActivationBindings {
   /** Bearer token guarding `POST /admin/licenses`. */
   ADMIN_API_TOKEN: string;
 
+  // --- NVIDIA restricted acquisition (public text vars) ---
+  /** Entra tenant of the signer app registration. */
+  AZURE_TENANT_ID?: string;
+  /** Client id of the least-privilege signer app registration. */
+  AZURE_NVIDIA_SAS_SIGNER_CLIENT_ID?: string;
+  /** Storage account holding the restricted container. */
+  AZURE_STORAGE_ACCOUNT?: string;
+  /** Private container for restricted NVIDIA packages. */
+  AZURE_NVIDIA_CONTAINER?: string;
+  /**
+   * Secrets Store binding for the signer app's client secret. Read lazily with
+   * `await env.AZURE_NVIDIA_SAS_SIGNER_CLIENT_SECRET.get()` at signing time;
+   * absent or failing only disables `/nvidia/authorize` (signing_unavailable).
+   */
+  AZURE_NVIDIA_SAS_SIGNER_CLIENT_SECRET?: { get(): Promise<string> };
   /**
    * Local/test only. When "true", enables the fixed dev license key.
    * Config validation rejects this when APP_ENV=production.
