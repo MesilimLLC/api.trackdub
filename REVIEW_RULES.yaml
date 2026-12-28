@@ -1,0 +1,116 @@
+# Kiro reviewer rules. Complements REVIEW.md (guidance) with checks that must be enforced.
+# Schema: https://github.com/kirodotdev/kiro-reviewer-action
+
+default-rule:
+  confidence-threshold: 8
+
+custom-rules:
+  - id: worker-is-authorization-boundary
+    rule: >-
+      The Worker is the only authorization boundary. Protected routes must
+      mount requireAuth (or an equivalent authorize middleware) explicitly and
+      authorize independently. Flag logic that trusts portal route guards or
+      portal session state. Flag new public routes that are not intentional and
+      documented. Admin and operator token gates must stay bearer-token based
+      and fail closed.
+    blocking: true
+    file-patterns: ['src/routes/**/*.ts', 'src/middleware/**/*.ts', 'src/activation/**/*.ts']
+
+  - id: cors-exact-origin
+    rule: >-
+      CORS must never use Access-Control-Allow-Origin "*" together with
+      credentials. The allowed origin stays exact (PORTAL_ORIGIN plus
+      documented localhost). Flag wildcard or reflected origins.
+    blocking: true
+    file-patterns: ['src/index.ts', 'src/middleware/**/*.ts', 'src/auth/**/*.ts', 'src/activation/**/*.ts']
+
+  - id: host-only-session-cookies
+    rule: >-
+      Session cookies stay host-only to the API origin (Secure, HttpOnly,
+      SameSite=Lax, Path=/, no Domain attribute). Flag enabling
+      crossSubDomainCookies or setting a cookie Domain.
+    blocking: true
+    file-patterns: ['src/auth/**/*.ts', 'src/middleware/**/*.ts', 'src/config/**/*.ts']
+
+  - id: no-secret-leakage
+    rule: >-
+      Secrets, session tokens, API keys and signing keys must not be logged,
+      returned in error bodies, or committed. Flag logging of request
+      headers, tokens, or env objects. Config validation errors shown to users
+      must stay secret-free. .dev.vars and other secret files must not be
+      committed.
+    blocking: true
+    file-patterns: ['src/**/*.ts', '.dev.vars*', 'cloudflare.config.ts']
+
+  - id: env-fail-closed
+    rule: >-
+      New environment variables must be validated in src/config/env.ts (and the
+      activation config where relevant) and documented in README.md. Validation
+      must keep failing closed on missing required secrets such as
+      BETTER_AUTH_SECRET, ADMIN_API_TOKEN and SIGNING_KEY. Flag defaults that
+      silently substitute for a missing secret.
+    blocking: true
+    file-patterns: ['src/config/**/*.ts', 'src/activation/config.ts', 'cloudflare.config.ts']
+
+  - id: invite-only-signup-enforced-server-side
+    rule: >-
+      Invite-only signup policy must be enforced by the Worker, not the SPA.
+      Flag changes that weaken invitation checks or let signup bypass them.
+    blocking: true
+    file-patterns: ['src/auth/**/*.ts', 'src/domain/invitation.ts', 'src/domain/signup.ts', 'src/routes/**/*.ts']
+
+  - id: stripe-webhook-verification
+    rule: >-
+      Stripe webhooks must verify the signature against the raw request body
+      before acting, and handlers must be idempotent. Flag processing of an
+      unverified payload. Live Stripe prices must not be created or archived by
+      code without explicit approval.
+    blocking: true
+    file-patterns: ['src/routes/webhooks.ts', 'src/routes/billing.ts', 'src/domain/stripeWebhook.ts', 'src/lib/stripe.ts']
+
+  - id: migrations-ship-with-schema
+    rule: >-
+      Drizzle schema changes must ship with a generated migration under
+      drizzle/ (main Worker) or drizzle-activation/ (activation Workers) in the
+      same PR. Destructive changes (drop table or column, type narrowing) must
+      be explicit and called out, with D1 local and remote impact stated.
+    blocking: true
+    file-patterns: ['src/db/schema.ts', 'src/activation/schema.ts', 'drizzle/**', 'drizzle-activation/**']
+
+  - id: domain-stays-pure
+    rule: >-
+      src/domain holds pure logic. Flag imports of Hono, Cloudflare bindings,
+      D1 or Drizzle clients, fetch calls, or other I/O in src/domain. Pass
+      dependencies in as arguments instead.
+    file-patterns: ['src/domain/**/*.ts']
+
+  - id: error-response-shape
+    rule: >-
+      Error responses keep the shared shape { error: { code, message,
+      requestId } }. Stack traces stay in logs only. Flag ad hoc error bodies
+      or responses that include stacks or upstream error details.
+    file-patterns: ['src/routes/**/*.ts', 'src/middleware/**/*.ts', 'src/lib/errors.ts']
+
+  - id: no-portal-code
+    rule: >-
+      Portal UI or SPA code (React components, pages, Lovable output) belongs
+      in MesilimLLC/portal.trackdub, not this Worker.
+    blocking: true
+
+  - id: no-fake-readiness
+    rule: >-
+      Registered, provisioned, queued, running, and succeeded are distinct
+      states for dubs and jobs. Flag code or responses that report one as
+      another, including success returned before a job or webhook outcome is
+      known.
+    blocking: true
+    file-patterns: ['src/domain/**/*.ts', 'src/lib/dubs.ts', 'src/lib/dub-pipeline.ts', 'src/routes/dubs.ts', 'src/routes/batch-events.ts', 'src/routes/billing.ts']
+
+  - id: tests-cover-auth-changes
+    rule: >-
+      Changes to auth, CORS, middleware, config validation, or error paths need
+      covering tests under test/ (Vitest, workerd pool) in the same PR.
+    file-patterns: ['src/auth/**/*.ts', 'src/middleware/**/*.ts', 'src/config/**/*.ts', 'src/routes/**/*.ts']
+
+file-exclusions:
+  use-defaults: true
