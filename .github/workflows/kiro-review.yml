@@ -59,7 +59,7 @@ jobs:
           fi
           echo "same_repo=true" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.KIRO_API_KEY != '' && steps.pr.outputs.same_repo != 'false'
         with:
           ref: ${{ steps.pr.outputs.sha || github.event.pull_request.head.sha }}
